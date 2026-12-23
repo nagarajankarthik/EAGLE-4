@@ -23,26 +23,26 @@ import pytest
 
 pytest.importorskip("vllm.v1.worker.gpu.spec_decode.speculator_config")
 
-import torch  # noqa: E402
-import vllm  # noqa: E402
-from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig  # noqa: E402
-from vllm.config.speculative import validate_and_normalize_dynamic_sd_schedule  # noqa: E402
-from vllm.model_executor.models.registry import ModelRegistry  # noqa: E402
-from vllm.utils.import_utils import resolve_obj_by_qualname  # noqa: E402
-from vllm.v1.worker.gpu.spec_decode import speculator_config as vllm_registry  # noqa: E402
-from vllm.v1.worker.gpu.spec_decode.eagle.config import Eagle3SpeculatorConfig  # noqa: E402
-from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator, DraftModelSpeculator  # noqa: E402
+import torch
+import vllm
+from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
+from vllm.config.speculative import validate_and_normalize_dynamic_sd_schedule
+from vllm.model_executor.models.registry import ModelRegistry
+from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.v1.worker.gpu.spec_decode import speculator_config as vllm_registry
+from vllm.v1.worker.gpu.spec_decode.eagle.config import Eagle3SpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator, DraftModelSpeculator
 
-from eagle_harness.core.limits import ComputeIntensity  # noqa: E402
-from eagle_harness.vllm import plugin  # noqa: E402
-from eagle_harness.vllm.adapter import HOOK_MAP  # noqa: E402
-from eagle_harness.vllm.config import (  # noqa: E402
+from eagle_harness.core.limits import ComputeIntensity
+from eagle_harness.vllm import plugin
+from eagle_harness.vllm.adapter import HOOK_MAP
+from eagle_harness.vllm.config import (
     METHOD_NAME,
     parse_speculator_options,
     refused_settings,
     verify_width_schedule,
 )
-from eagle_harness.vllm.speculator_config import HarnessSpeculatorConfig, check_tree_engine  # noqa: E402
+from eagle_harness.vllm.speculator_config import HarnessSpeculatorConfig, check_tree_engine
 
 COST = {"data_path": "/nonexistent/cost-data"}
 STATIC = {"mode": "static"}
@@ -518,6 +518,13 @@ def test_moe_targets_with_data_parallelism_refuse_a_schedule(make_spec):
     assert not refused_settings(_resolved(make_spec(STATIC), is_moe=True, data_parallel_size=2))
 
 
+def test_prefill_skip_draft_verification_refuses_a_schedule(make_spec):
+    """vLLM drops a batch-size schedule with ``prefill_skip_draft_verification``; a static chain has none to drop."""
+    with pytest.raises(ValueError, match="prefill_skip_draft_verification with a batch-size schedule"):
+        make_spec(COST | {"node_top_k": 1}, prefill_skip_draft_verification=True)
+    assert make_spec(CHAIN, prefill_skip_draft_verification=True).prefill_skip_draft_verification
+
+
 @pytest.mark.parametrize(
     "parallel",
     [
@@ -531,7 +538,8 @@ def test_moe_targets_with_data_parallelism_refuse_a_schedule(make_spec):
     ids=["tp", "tp-ep", "dp", "dp-ep", "tp-dp-ep", "pcp-ep"],
 )
 def test_latent_moe_drafts_are_refused_exactly_on_all2all_kernels(make_spec, parallel):
-    """Matches vLLM's own rule (``FusedMoEParallelConfig.use_all2all_kernels``) for the MoE built on these sizes."""
+    """Matches vLLM's own rule (``FusedMoEParallelConfig.use_all2all_kernels``) for the MoE built on these sizes; tree
+    mode also refuses data parallelism."""
     import transformers
     from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 
@@ -552,10 +560,14 @@ def test_latent_moe_drafts_are_refused_exactly_on_all2all_kernels(make_spec, par
         all2all_backend=config.all2all_backend,
         enable_eplb=False,
     )
-    spec = make_spec(CHAIN)
-    latent = _resolved(spec, draft=transformers.LlamaConfig(**NEMOTRON35_DRAFT), **parallel)
-    assert bool(refused_settings(latent)) == moe.use_all2all_kernels
+    spec, draft = make_spec(CHAIN), transformers.LlamaConfig(**NEMOTRON35_DRAFT)
+    assert bool(refused_settings(_resolved(spec, draft=draft, **parallel))) == moe.use_all2all_kernels
     assert not refused_settings(_resolved(spec, **parallel))  # a dense draft runs no MoE collectives
+    # Tree drafters of data-parallel ranks do not run in step, so tree mode refuses the MoE's gathers across them too.
+    tree = refused_settings(_resolved(make_spec(STATIC), draft=draft, **parallel))
+    in_tree = "a latent-MoE draft with data_parallel_size > 1 in tree mode" in tree
+    assert in_tree == (config.data_parallel_size > 1)
+    assert bool(tree) == (in_tree or moe.use_all2all_kernels)
 
 
 @pytest.mark.parametrize(
@@ -660,13 +672,19 @@ def _first(calls: list[tuple[int, str]], callee: str) -> int:
 
 def test_vllm_runner_calls_the_verify_hooks_at_their_seams():
     """The tree verify relies on where vLLM's runner calls the speculator: the speculator's sampler only when no
-    model state supplies one; the staging after the forward's inputs exist and before it runs; one rejection sampler
-    call per step (the accepted-path commit runs inside it), before the sampled tokens are post-processed."""
+    model state supplies one, in place of the default rejection sampler; the staging after the forward's inputs
+    (M-RoPE positions included) exist and before it runs; one rejection sampler call per step (the accepted-path
+    commit runs inside it), before the sampled tokens are post-processed."""
     calls = _runner_calls("_init_runtime_state")
-    assert _first(calls, "self.model_state.custom_sampler") < _first(calls, "self.speculator.custom_sampler")
+    assert (
+        _first(calls, "self.model_state.custom_sampler")
+        < _first(calls, "self.speculator.custom_sampler")
+        < _first(calls, "RejectionSampler")
+    )
     calls = _runner_calls("execute_model")
     assert (
-        _first(calls, "self.pp_handler.prepare_intermediate_tensors")
+        _first(calls, "self.model_state.prepare_inputs")
+        < _first(calls, "self.pp_handler.prepare_intermediate_tensors")
         < _first(calls, "self.speculator.prepare_verify_inputs")
         < _first(calls, "self.step_timing.forward_start")
     )

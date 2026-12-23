@@ -15,7 +15,7 @@ from dataclasses import asdict
 from typing import Any
 
 import torch
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 from eagle_harness.core.calibration import (
     AttentionShape,
@@ -371,8 +371,11 @@ def merge(raw_paths: list[str]) -> tuple[list[dict], list[dict], int, bool, int,
 
 def release(version: str) -> str:
     """The release a vLLM build belongs to (``0.36.0rc1.dev496+gad4f898e4`` -> ``0.36.0rc1``): tables stay valid
-    across rebuilds of one release."""
-    parsed = Version(version)
+    across rebuilds of one release. An unversioned build (``dev``) is keyed as is."""
+    try:
+        parsed = Version(version)
+    except InvalidVersion:
+        return version
     return parsed.base_version + "".join(map(str, parsed.pre or ()))
 
 

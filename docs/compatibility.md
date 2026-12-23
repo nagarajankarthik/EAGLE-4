@@ -98,7 +98,8 @@ priced. In both modes:
 
 - adaptive verification, a `rejection_sample_method` other than `standard`, and trace replay;
 - Qwen4Exp targets (also when loaded through an alias such as `Qwen4MoeForConditionalGeneration`);
-- a batch-size schedule on a MoE target with `data_parallel_size` above 1, which vLLM drops;
+- a batch-size schedule that vLLM drops: on a MoE target with `data_parallel_size` above 1, or with
+  `prefill_skip_draft_verification`;
 - a latent-MoE draft where its MoE would use all-to-all kernels: expert parallelism together with data or prefill
   context parallelism. Tensor parallelism, with or without expert parallelism, is allowed;
 - a chain schedule that selects native target decode (width 0).
@@ -107,6 +108,8 @@ Tree mode (`node_top_k` above 1) also refuses:
 
 - pipeline or decode context parallelism, microbatching, batch-sharded sampling, probabilistic drafts and
   `prefill_skip_draft_verification`;
+- a latent-MoE draft with `data_parallel_size` above 1, with or without expert parallelism: its MoE exchanges tokens
+  across data-parallel ranks, whose tree drafters do not run in step;
 - KV connectors or KV offloading, auxiliary outputs, ReplaySSM, a quantized KV cache and platforms other than CUDA;
 - a target that takes its samplers from its own model state, so the tree rejection sampler would not run;
 - target layers the tree verify does not cover: attention not on `--attention-backend CUSTOM`, or with a sliding

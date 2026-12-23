@@ -19,9 +19,9 @@ What changes for vLLM users ([migration](../migration.md#from-the-eagle-010-vllm
   ([calibration](../calibration.md#calibrate-again-after-a-vllm-update)).
 - **No native target decode.** A chain schedule that selects width 0 refuses startup.
 - **Refused settings.** Both modes refuse adaptive verification, non-standard rejection sampling, trace replay,
-  Qwen4Exp targets and latent-MoE drafts on all-to-all expert parallelism. Tree mode also refuses the settings and
-  target layers its verify does not cover, including KV cache groups with strided kernel blocks
-  ([list](../compatibility.md#settings-vllm-refuses)).
+  Qwen4Exp targets, batch-size schedules that vLLM drops and latent-MoE drafts on all-to-all expert parallelism.
+  Tree mode also refuses latent-MoE drafts with data parallelism, and the settings and target layers its verify does
+  not cover, including KV cache groups with strided kernel blocks ([list](../compatibility.md#settings-vllm-refuses)).
 - **Linear backend.** `--linear-backend flashinfer_cutedsl` needs a Blackwell GPU; leave it out on H200.
 
 The vLLM speed and correctness measurements in the [support matrix](../support-matrix.md) were taken on the eagle

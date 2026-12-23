@@ -136,7 +136,9 @@ def test_measure_records_resolved_model_limit(monkeypatch, tmp_path):
 
     llm = SimpleNamespace(llm_engine=SimpleNamespace(vllm_config=config), collective_rpc=rpc)
     monkeypatch.setattr(calibrate, "engine", lambda *args, **kwargs: llm)
-    key = calibrate.CostKey(gpu="fixture", gpu_count=1, model="target", draft="draft", engine="vllm fixture", dtype="bfloat16")
+    key = calibrate.CostKey(
+        gpu="fixture", gpu_count=1, model="target", draft="draft", engine="vllm fixture", dtype="bfloat16"
+    )
     monkeypatch.setattr(calibrate, "cost_key", lambda *args: key)
     output = tmp_path / "raw.json"
     calibrate.measure(str(output), 64, False, [1], 256, 1, model="target", draft="draft")
@@ -183,6 +185,7 @@ def test_measure_keys_tables_like_the_server(monkeypatch, tmp_path):
         ("0.36.0rc1.dev12+g29b3a11e1.precompiled", "0.36.0rc1"),
         ("0.36.0rc1", "0.36.0rc1"),
         ("0.36.0", "0.36.0"),
+        ("dev", "dev"),  # vllm/version.py without _version.py
     ],
 )
 def test_cost_tables_are_keyed_on_the_vllm_release(version, release):

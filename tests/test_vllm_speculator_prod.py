@@ -18,14 +18,14 @@ import torch
 
 pytest.importorskip("vllm.v1.worker.gpu.spec_decode.speculator_config")
 
-from vllm.config.compilation import CUDAGraphMode  # noqa: E402
-from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import SpeculatorCudaGraphManager  # noqa: E402
-from vllm.v1.worker.utils import AttentionGroup  # noqa: E402
+from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import SpeculatorCudaGraphManager
+from vllm.v1.worker.utils import AttentionGroup
 
-from eagle_harness.vllm import speculator as module  # noqa: E402
-from eagle_harness.vllm.speculator import HarnessSpeculator, check_contiguous_kernel_blocks  # noqa: E402
-from eagle_harness.vllm.tree_accept import TreeRejectionSampler  # noqa: E402
-from eagle_harness.vllm.verify_layout import TreeStore, VerifyStage  # noqa: E402
+from eagle_harness.vllm import speculator as module
+from eagle_harness.vllm.speculator import HarnessSpeculator, check_contiguous_kernel_blocks
+from eagle_harness.vllm.tree_accept import TreeRejectionSampler
+from eagle_harness.vllm.verify_layout import TreeStore, VerifyStage
 
 DEV = torch.device("cpu")
 SLOTS, WIDTH = 4, 3
@@ -333,3 +333,18 @@ def test_bind_checks_the_target_and_draft_groups():
     speculator.target_attn_groups, speculator.attn_groups = [[_group(0, 0)]], [[_group(3, 8)]]
     with pytest.raises(NotImplementedError, match="KV cache group 3"):
         speculator._bind()
+
+
+@pytest.mark.parametrize("tree", [True, False], ids=["tree", "chain"])
+def test_capture_refuses_strided_kernel_blocks_at_startup_in_tree_mode(monkeypatch, tree):
+    captured = []
+    monkeypatch.setattr(_defining("capture"), "capture", lambda self: captured.append(self))
+    speculator = _speculator(tree)
+    speculator.target_attn_groups, speculator.attn_groups = [[_group(0, 0)]], [[_group(3, 8)]]
+    if tree:
+        with pytest.raises(NotImplementedError, match="KV cache group 3"):
+            speculator.capture()
+        assert not captured
+    else:
+        speculator.capture()
+        assert captured == [speculator]

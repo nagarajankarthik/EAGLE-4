@@ -118,7 +118,8 @@ class HarnessSpeculator(EagleSpeculator):
                 min_gain=0.0 if gain == DERIVED else gain,
                 cost_tables=(
                     derived_cost_tables(
-                        self.options, key,
+                        self.options,
+                        key,
                         schedule=self.speculative_config.num_speculative_tokens_per_batch_size,
                         max_batch_size=self.max_num_reqs,
                     )
@@ -151,6 +152,11 @@ class HarnessSpeculator(EagleSpeculator):
             self.decode_cudagraph_manager = SpeculatorCudaGraphManager(
                 self.vllm_config, self.device, CUDAGraphMode.NONE, decode_query_lens={1: self.max_num_reqs}
             )
+
+    def capture(self) -> None:
+        if self.tree_mode:  # runs after KV allocation: refuse before serving (eager engines refuse in _bind)
+            check_contiguous_kernel_blocks(self.target_attn_groups + self.attn_groups)
+        super().capture()
 
     # ------------------------------------------------------------------ KV caches and state of the target
     def _groups(self) -> list[tuple[int, int, list[Any]]]:

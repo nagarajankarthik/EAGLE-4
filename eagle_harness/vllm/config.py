@@ -287,10 +287,14 @@ def refused_settings(spec_config: Any) -> List[str]:
 
     Both modes refuse verification other than the standard lossless one (the schedules price exactly that), a
     schedule vLLM would drop, Qwen4Exp targets and a latent-MoE draft on all-to-all expert parallelism (its MoE runs
-    collectives inside conditional CUDA graphs). Tree mode also refuses what the tree verify does not cover.
+    collectives inside conditional CUDA graphs). Tree mode also refuses what the tree verify does not cover, and a
+    latent-MoE draft on data parallelism: its MoE gathers across data-parallel ranks, whose tree drafters do not run
+    in step.
     """
     target, parallel = spec_config.target_model_config, spec_config.target_parallel_config
     model_type = target.hf_text_config.model_type
+    scheduled = spec_config.num_speculative_tokens_per_batch_size is not None
+    latent_moe = draft_moe_architecture(spec_config.draft_model_config.hf_config) == LATENT_MOE_ARCHITECTURE
     checks = [
         (spec_config.enable_adaptive_verification, "enable_adaptive_verification"),
         (
@@ -300,16 +304,18 @@ def refused_settings(spec_config: Any) -> List[str]:
         (target.enable_trace_replay, "enable_trace_replay"),
         (model_type.startswith("qwen4_exp"), f"a Qwen4Exp target (model_type {model_type!r})"),
         (
-            spec_config.num_speculative_tokens_per_batch_size is not None
-            and target.is_moe
-            and parallel.data_parallel_size > 1,
+            scheduled and target.is_moe and parallel.data_parallel_size > 1,
             "a batch-size schedule on a MoE target with data_parallel_size > 1, which vLLM drops",
+        ),
+        (
+            scheduled and spec_config.prefill_skip_draft_verification,
+            "prefill_skip_draft_verification with a batch-size schedule, which vLLM drops",
         ),
         (
             # vLLM's FusedMoEParallelConfig.use_all2all_kernels (model_executor/layers/fused_moe/config.py), which
             # needs the process groups. The draft MoE takes the target's ParallelConfig; its sequence-parallel case
             # needs data parallelism.
-            draft_moe_architecture(spec_config.draft_model_config.hf_config) == LATENT_MOE_ARCHITECTURE
+            latent_moe
             and parallel.enable_expert_parallel
             and (parallel.data_parallel_size > 1 or parallel.prefill_context_parallel_size > 1),
             (
@@ -326,6 +332,10 @@ def refused_settings(spec_config: Any) -> List[str]:
             (bool(parallel.enable_batch_sharded_sampling), "enable_batch_sharded_sampling in tree mode"),
             (spec_config.draft_sample_method == "probabilistic", "draft_sample_method='probabilistic' in tree mode"),
             (spec_config.prefill_skip_draft_verification, "prefill_skip_draft_verification in tree mode"),
+            (
+                latent_moe and parallel.data_parallel_size > 1,
+                "a latent-MoE draft with data_parallel_size > 1 in tree mode",
+            ),
         ]
     return [setting for refused, setting in checks if refused]
 
