@@ -23,6 +23,7 @@ import pytest
 
 pytest.importorskip("vllm.v1.worker.gpu.spec_decode.speculator_config")
 
+import torch  # noqa: E402
 import vllm  # noqa: E402
 from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig  # noqa: E402
 from vllm.config.speculative import validate_and_normalize_dynamic_sd_schedule  # noqa: E402
@@ -58,6 +59,7 @@ TINY_LLAMA = {
     "torch_dtype": "bfloat16",
 }
 AUX_LAYERS = [0, 1]  # the target layers whose output the draft reads
+BF16 = torch.bfloat16
 
 
 @pytest.fixture
@@ -673,40 +675,110 @@ def test_vllm_runner_calls_the_verify_hooks_at_their_seams():
     assert _first(calls, "self.sample") < _first(calls, "self.postprocess_sampled")
 
 
-def test_gdn_extension_factory_follows_the_mode():
+def _layer(cls: type | str, **attrs):
+    """A ``cls`` module with the attributes the tree verify checks read (vLLM's layers need a GPU and a model to
+    build)."""
+    cls = resolve_obj_by_qualname(cls) if isinstance(cls, str) else cls
+    layer = cls.__new__(cls)
+    torch.nn.Module.__init__(layer)
+    layer.__dict__.update(attrs)
+    return layer
+
+
+GDN = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn.QwenGatedDeltaNetAttention"
+MAMBA2 = "vllm.model_executor.layers.mamba.mamba_mixer2.MambaMixer2"
+MAMBA_LIKE = {"conv_kernel_size": 4, "get_state_dtype": lambda: (BF16, torch.float32)}  # a supported GDN / Mamba2
+
+
+def _gdn(**attrs):
+    return _layer(GDN, **{"head_k_dim": 128, "beta_scale": 1.0} | MAMBA_LIKE | attrs)
+
+
+def _mamba2(**attrs):
+    return _layer(MAMBA2, **MAMBA_LIKE | attrs)
+
+
+def _attention(impl_cls: str = "eagle_harness.vllm.tree_attention.TreeFlashAttentionImpl", sliding_window=None, **impl):
+    attn_impl = object.__new__(resolve_obj_by_qualname(impl_cls))
+    attn_impl.__dict__.update(
+        {"logits_soft_cap": 0, "sinks": None, "alibi_slopes": None, "kv_cache_dtype": "auto"} | impl
+    )
+    return _layer("vllm.model_executor.layers.attention.Attention", impl=attn_impl, sliding_window=sliding_window)
+
+
+def _target(*layers) -> torch.nn.Module:
+    return torch.nn.Sequential(torch.nn.Linear(2, 2), *layers)
+
+
+def test_tree_verify_is_attached_to_every_gdn_and_mamba2_layer():
     from vllm.model_executor.layers.mamba.verify_extension import LinearAttnVerifyExtension
 
-    from eagle_harness.vllm.gdn_tree_verify import TreeVerify, create_extension
+    from eagle_harness.vllm.gdn_tree_verify import TreeVerify, attach_tree_verify
 
-    def config(options):
-        return SimpleNamespace(speculative_config=SimpleNamespace(speculator_options=options))
+    gdn, mamba2, attn = _gdn(), _mamba2(), _attention()
+    attach_tree_verify(_target(gdn, attn, mamba2, _gdn()))
+    assert isinstance(gdn.verify_extension, TreeVerify) and isinstance(gdn.verify_extension, LinearAttnVerifyExtension)
+    assert mamba2.verify_extension is gdn.verify_extension  # stateless: one instance serves every layer
+    assert "verify_extension" not in vars(attn)
+    assert type(gdn).verify_extension is None  # vLLM's default for any other model is untouched
 
-    assert create_extension(config(CHAIN)) is None  # a chain is verified by vLLM's own kernels
-    extension = create_extension(config(STATIC))
-    assert isinstance(extension, TreeVerify) and isinstance(extension, LinearAttnVerifyExtension)
 
+@pytest.mark.parametrize(
+    "layer, message",
+    [
+        (
+            lambda: _layer(
+                "vllm.model_executor.layers.mamba.gdn.olmo_gdn_linear_attn.OlmoHybridGatedDeltaNetAttention"
+            ),
+            "OlmoHybridGatedDeltaNetAttention (no tree verify)",
+        ),
+        (lambda: _layer("vllm.model_executor.layers.mamba.short_conv.ShortConv"), "ShortConv (no tree verify)"),
+        (
+            lambda: _attention("vllm.v1.attention.backends.flash_attn.FlashAttentionImpl"),
+            "Attention (FlashAttentionImpl, not the tree attention",
+        ),
+        (lambda: _attention(sliding_window=4096), "Attention (sliding window)"),
+        (lambda: _attention(logits_soft_cap=30.0), "Attention (logits soft cap)"),
+        (lambda: _attention(sinks=torch.zeros(4)), "Attention (attention sinks)"),
+        (lambda: _attention(alibi_slopes=torch.ones(4)), "Attention (ALiBi)"),
+        (lambda: _attention(kv_cache_dtype="fp8"), "Attention (fp8 KV cache)"),
+        (lambda: _gdn(beta_scale=2.0), "QwenGatedDeltaNetAttention (beta scale 2.0)"),
+        (lambda: _gdn(head_k_dim=96), "QwenGatedDeltaNetAttention (key head dim 96, not a power of 2)"),
+        (lambda: _gdn(conv_kernel_size=3), "QwenGatedDeltaNetAttention (conv width 3, not 4)"),
+        (lambda: _mamba2(conv_kernel_size=3), "MambaMixer2 (conv width 3, not 4)"),
+        (
+            lambda: _mamba2(get_state_dtype=lambda: (torch.float32, torch.float32)),
+            "MambaMixer2 (torch.float32 conv state, not 16-bit)",
+        ),
+        (lambda: _mamba2(get_state_dtype=lambda: (BF16, torch.int8)), "MambaMixer2 (torch.int8 state)"),
+    ],
+    ids=[
+        "gdn subclass",
+        "short conv",
+        "backend",
+        "sliding window",
+        "soft cap",
+        "sinks",
+        "alibi",
+        "fp8 kv",
+        "beta scale",
+        "key dim",
+        "gdn conv width",
+        "conv width",
+        "fp32 conv",
+        "int8 state",
+    ],
+)
+def test_tree_mode_refuses_target_layers_the_tree_verify_does_not_cover(layer, message):
+    """vLLM's own kernels (or the tree kernels on what they ignore) would verify every tree wrongly, so the target is
+    refused at load, before any layer gets the extension."""
+    from eagle_harness.vllm.gdn_tree_verify import attach_tree_verify
 
-def test_tree_mode_refuses_linear_layers_the_extension_cannot_reach(monkeypatch):
-    """A Mamba2 layer reaches the tree verify only through vLLM's Mamba2 hook; without it (or for any other linear
-    layer) vLLM's kernels would verify every tree as a chain, so the speculator refuses the target."""
-    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
-    from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
-
-    from eagle_harness.vllm.gdn_tree_verify import LinearAttnVerifyExtension, check_tree_verifiable
-
-    gdn, mamba2 = object.__new__(QwenGatedDeltaNetAttention), object.__new__(MambaMixer2)
-    check_tree_verifiable([gdn, gdn])
-    with pytest.raises(RuntimeError, match="object layers"):
-        check_tree_verifiable([gdn, object()])
-
-    def mamba2_hook(self, rows):
-        raise AssertionError("not called")
-
-    monkeypatch.setattr(LinearAttnVerifyExtension, "forward_mamba2_spec_rows", mamba2_hook, raising=False)
-    check_tree_verifiable([gdn, mamba2])
-    monkeypatch.delattr(LinearAttnVerifyExtension, "forward_mamba2_spec_rows")
-    with pytest.raises(RuntimeError, match="MambaMixer2 layers.*forward_mamba2_spec_rows"):
-        check_tree_verifiable([gdn, mamba2])
+    gdn = _gdn()
+    with pytest.raises(NotImplementedError, match="cannot verify the target's") as error:
+        attach_tree_verify(_target(gdn, _attention(), _mamba2(), layer()))
+    assert message in str(error.value) and "use chain mode" in str(error.value)
+    assert "verify_extension" not in vars(gdn)
 
 
 def test_draft_aux_norms_run_on_the_kernel_ops(monkeypatch):

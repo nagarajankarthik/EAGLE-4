@@ -148,7 +148,10 @@ def test_padded_requests_are_skipped():
 def _mamba2_rows(
     p, xbc, conv_state, weight, bias, ssm_state, slots, accepted, qsl, out, heads, head_dim, groups, dstate
 ):
-    return SimpleNamespace(
+    """vLLM's own ``Mamba2SpecRows``, so a field it renames or adds fails here."""
+    from vllm.model_executor.layers.mamba.verify_extension import Mamba2SpecRows
+
+    return Mamba2SpecRows(
         layer_name="layers.0",
         hidden_states_B_C=xbc,
         dt=p.dt,
@@ -230,7 +233,7 @@ def test_spec_rows_read_the_projection_in_place_and_write_the_layer_output():
     try:
         got_conv, got_ssm = conv0.clone(), ssm0.clone()
         out = torch.zeros(tokens + 2, inner, device=DEV, dtype=HALF)[:tokens]  # the layer's buffer, cut to the rows
-        TreeVerify(None).forward_mamba2_spec_rows(
+        TreeVerify().forward_mamba2_spec_rows(
             _mamba2_rows(
                 p, xbc, got_conv, weight, bias, got_ssm, slots, accepted, qsl, out, heads, head_dim, groups, dstate
             )
@@ -304,11 +307,12 @@ def test_a_chain_is_what_vllm_verifies(state_dtype, accepted):
         ([random_tree(16, 8), CHAIN], [None, [0, 1, 2]]),
     ],
 )
-def test_a_committed_tree_round_continues_like_the_accepted_chain(parent_lists, paths):
+@pytest.mark.parametrize("layout", ["DS", "SD"])
+def test_a_committed_tree_round_continues_like_the_accepted_chain(monkeypatch, parent_lists, paths, layout):
     """Tree verify through the extension + ``LinearStateCommit``, then vLLM's own chain kernels resume exactly as
-    after verifying only the accepted path as a chain."""
+    after verifying only the accepted path as a chain, in either of vLLM's conv state layouts."""
     from tests.test_gdn_tree_kernels import deepest_path
-    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+    from vllm.model_executor.layers.mamba import mamba_utils
     from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
     from vllm.model_executor.layers.mamba.ops.mamba_ssm import selective_state_update
 
@@ -329,7 +333,8 @@ def test_a_committed_tree_round_continues_like_the_accepted_chain(parent_lists, 
     weight, bias = torch.randn(dim, 4, device=DEV, dtype=bf16) * 0.5, torch.randn(dim, device=DEV, dtype=bf16)
     slots = torch.arange(1, 1 + reqs * width, dtype=torch.int32, device=DEV).view(reqs, width)
     first = torch.tensor([1, 2][:reqs], dtype=torch.int32, device=DEV)  # accepted before the round
-    dim_first = is_conv_state_dim_first()
+    monkeypatch.setattr(mamba_utils, "get_conv_state_layout", lambda: layout)
+    dim_first = mamba_utils.is_conv_state_dim_first()
     state_len = 3 + width - 1
     conv_raw = torch.randn(
         (reqs * width + 1, dim, state_len) if dim_first else (reqs * width + 1, state_len, dim), device=DEV, dtype=bf16
@@ -342,7 +347,7 @@ def test_a_committed_tree_round_continues_like_the_accepted_chain(parent_lists, 
     published = torch.zeros(reqs, width, dtype=torch.int32, device=DEV)
     set_stage(SimpleNamespace(ancestors=ancestors, parents=parents, state_slots={"layers.0": published}))
     try:
-        TreeVerify(None).forward_mamba2_spec_rows(
+        TreeVerify().forward_mamba2_spec_rows(
             _mamba2_rows(
                 p,
                 xbc,

@@ -3,7 +3,8 @@
 
 """Linear-attention tree verify for vLLM hybrid targets: GDN (Qwen3.5 / 3.8) and Mamba2 (NemotronH).
 
-Plugs into vLLM's ``LinearAttnVerifyExtension``: the Qwen GDN layer hands it the speculative-decode rows of every
+In tree mode the speculator attaches :class:`TreeVerify` as the ``verify_extension`` of every GDN and Mamba2 layer of
+the target (:func:`attach_tree_verify`, at load): the Qwen GDN layer then hands it the speculative-decode rows of every
 forward (``GDNSpecRows``) and the Mamba2 layer its decode rows (``Mamba2SpecRows``) in place of their own conv and
 recurrence kernels. vLLM verifies a chain with one state row per verify row: row ``i`` of request ``b`` stores its
 recurrent state in the state slot ``slots[b, i]`` (the request's block table), the convolution window of the request
@@ -49,11 +50,8 @@ class TreeVerify(LinearAttnVerifyExtension):
     """Runs a GDN or Mamba2 layer's spec-decode rows through the tree kernels with the staged layout.
 
     Trees when the stage verifies trees; otherwise the stage holds chain layouts (a mixed batch), which the same
-    kernels compute as vLLM's chain kernels do.
+    kernels compute as vLLM's chain kernels do. Stateless: one instance serves every layer.
     """
-
-    def __init__(self, vllm_config: Any):
-        self.vllm_config = vllm_config
 
     def forward_spec_rows(self, rows: GDNSpecRows) -> None:
         stage = _staged()
@@ -141,22 +139,67 @@ class TreeVerify(LinearAttnVerifyExtension):
             published[:reqs].copy_(rows.state_indices)
 
 
+def attach_tree_verify(model: torch.nn.Module) -> None:
+    """Hand the spec-decode rows of the target's GDN and Mamba2 layers to :class:`TreeVerify`, after refusing a target
+    with any KV cache layer the tree verify does not cover (:func:`check_tree_verifiable`)."""
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+
+    layers = [module for module in model.modules() if isinstance(module, AttentionLayerBase)]
+    check_tree_verifiable(layers)
+    extension = TreeVerify()
+    for layer in layers:
+        if hasattr(layer, "verify_extension"):  # the GDN and Mamba2 layers: vLLM's hook
+            layer.verify_extension = extension
+
+
 def check_tree_verifiable(layers: Sequence[Any]) -> None:
-    """Refuse a target with linear-attention layers that do not hand their rows to this extension: their in-tree
-    kernels would verify every tree as a chain."""
+    """Refuse a target whose KV cache layers a tree verify would compute wrongly: any layer but vLLM's own full
+    attention on the tree attention backend, Qwen GDN and Mamba2 (exact classes: a subclass may route its rows past
+    the hooks), and those three with what the tree kernels ignore or do not address."""
+    refused = sorted({f"{type(layer).__name__} ({reason})" for layer in layers if (reason := _unverifiable(layer))})
+    if refused:
+        raise NotImplementedError(
+            f"eagle_harness tree mode cannot verify the target's {'; '.join(refused)} layers; use chain mode "
+            "(node_top_k 1)"
+        )
+
+
+def _unverifiable(layer: Any) -> str | None:
+    """Why the tree verify cannot run ``layer``, or None."""
+    from vllm.model_executor.layers.attention import Attention
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
     from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+    from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
-    handled: tuple[type, ...] = (QwenGatedDeltaNetAttention,)
-    if "forward_mamba2_spec_rows" in vars(LinearAttnVerifyExtension):
-        handled += (MambaMixer2,)
-    unhandled = sorted({type(layer).__name__ for layer in layers if not isinstance(layer, handled)})
-    if unhandled:
-        raise RuntimeError(
-            f"eagle_harness: tree verify cannot run on {', '.join(unhandled)} layers with this vLLM (only "
-            f"{', '.join(t.__name__ for t in handled)} hand their rows to the verify extension); Mamba2 needs vLLM's "
-            "Mamba2 verify hook (LinearAttnVerifyExtension.forward_mamba2_spec_rows)"
-        )
+    from eagle_harness.vllm.tree_attention import TreeFlashAttentionImpl
+
+    kind = type(layer)
+    if kind is Attention:
+        impl = layer.impl
+        if not isinstance(impl, TreeFlashAttentionImpl):
+            return f"{type(impl).__name__}, not the tree attention: --attention-backend CUSTOM"
+        checks = [
+            (layer.sliding_window is not None, "sliding window"),
+            (bool(impl.logits_soft_cap), "logits soft cap"),
+            (impl.sinks is not None, "attention sinks"),
+            (impl.alibi_slopes is not None, "ALiBi"),
+            (is_quantized_kv_cache(impl.kv_cache_dtype), f"{impl.kv_cache_dtype} KV cache"),
+        ]
+    elif kind in (QwenGatedDeltaNetAttention, MambaMixer2):
+        conv_dtype, ssm_dtype = layer.get_state_dtype()[:2]
+        checks = [
+            (layer.conv_kernel_size != 4, f"conv width {layer.conv_kernel_size}, not 4"),
+            (conv_dtype.itemsize != 2, f"{conv_dtype} conv state, not 16-bit"),
+            (ssm_dtype not in _TL_DTYPES, f"{ssm_dtype} state"),
+        ]
+        if kind is QwenGatedDeltaNetAttention:
+            checks += [
+                (layer.head_k_dim.bit_count() != 1, f"key head dim {layer.head_k_dim}, not a power of 2"),
+                (layer.beta_scale != 1.0, f"beta scale {layer.beta_scale}"),
+            ]
+    else:
+        return "no tree verify"
+    return ", ".join(reason for failed, reason in checks if failed) or None
 
 
 def _staged() -> VerifyStage:
@@ -164,15 +207,6 @@ def _staged() -> VerifyStage:
     if stage is None:
         raise RuntimeError("eagle_harness: a linear-attention verify ran before the speculator staged its layout")
     return stage
-
-
-def create_extension(vllm_config: Any) -> TreeVerify | None:
-    """The verify extension of the linear-attention layers: a tree verify, or None for vLLM's chain verify."""
-    from eagle_harness.vllm.config import parse_options
-
-    if parse_options(vllm_config.speculative_config).node_top_k == 1:
-        return None  # a chain is vLLM's own verify
-    return TreeVerify(vllm_config)
 
 
 @triton.jit

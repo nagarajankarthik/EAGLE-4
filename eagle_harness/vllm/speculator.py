@@ -45,7 +45,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
 from eagle_harness.vllm.batch_policy import BatchPolicy, host_speculator_hooks
 from eagle_harness.vllm.config import DERIVED, VllmOptions, check_data_key, parse_options
 from eagle_harness.vllm.depth_stop import derived_cost_tables
-from eagle_harness.vllm.gdn_tree_verify import LinearStateCommit, check_tree_verifiable
+from eagle_harness.vllm.gdn_tree_verify import LinearStateCommit, attach_tree_verify
 from eagle_harness.vllm.round_commit import KvCompactor, chainize
 from eagle_harness.vllm.round_recorder import ServedRoundRecorder
 from eagle_harness.vllm.speculator_config import check_tree_engine
@@ -104,6 +104,7 @@ class HarnessSpeculator(EagleSpeculator):
             check_data_key(self.speculative_config, key)
         super().load_model(target_model)
         if self.tree_mode:
+            attach_tree_verify(target_model)
             (self.draft_layer_name,) = self.draft_attn_layer_names
             layer = self.vllm_config.compilation_config.static_forward_context[self.draft_layer_name]
             gain = self.options.depth_stop_gain
@@ -139,10 +140,9 @@ class HarnessSpeculator(EagleSpeculator):
                     f"eagle_harness tree mode needs its own rejection sampler, but {type(self.model_state).__name__} "
                     "supplies vLLM's samplers; use chain mode (node_top_k 1)"
                 )
-            linear = [layers for _, _, layers in self._groups() if layers and not isinstance(layers[0], Attention)]
-            check_tree_verifiable([layer for layers in linear for layer in layers])
-            for layers in linear:  # one linear layer of each group publishes the group's state slots
-                self.stage.publish_slots_of(layers[0].prefix)
+            for _, _, layers in self._groups():  # one linear layer of each group publishes the group's state slots
+                if layers and not isinstance(layers[0], Attention):
+                    self.stage.publish_slots_of(layers[0].prefix)
             self.drafter.graphs = cudagraph_mode != CUDAGraphMode.NONE
             # the draft steps are the drafter's (one graph of its own per batch size); only the draft prefill is a vLLM graph
             self.decode_cudagraph_manager = SpeculatorCudaGraphManager(

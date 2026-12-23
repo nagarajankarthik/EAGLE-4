@@ -219,10 +219,11 @@ def test_recurrence_continues_each_row_from_its_parent(parent_lists, dims):
             torch.testing.assert_close(state[int(slots[i, row])], want, atol=1e-4, rtol=1e-4)
 
 
-def test_spec_rows_read_the_packed_projection_in_place_and_write_the_layer_output():
+@pytest.mark.parametrize("strided_slots", [False, True])
+def test_spec_rows_read_the_packed_projection_in_place_and_write_the_layer_output(strided_slots):
     """``TreeVerify.forward_spec_rows`` on strided views of the projections == tree_conv + contiguous
     q/k/v/a/b + tree_recurrence, bit for bit; the output lands in the layer's buffer and the publishing layer's
-    slots are copied out."""
+    slots are copied out. vLLM may hand the slots as the first columns of its block table (a row-strided view)."""
     from types import SimpleNamespace
 
     pytest.importorskip("vllm")
@@ -241,6 +242,10 @@ def test_spec_rows_read_the_packed_projection_in_place_and_write_the_layer_outpu
     published = torch.zeros(len(plists), width + 1, dtype=torch.int32, device=DEV)
     set_stage(SimpleNamespace(ancestors=ancestors, parents=parents, state_slots={"layers.0": published}))
     slots = torch.arange(1, 1 + len(plists) * (width + 1), dtype=torch.int32, device=DEV).view(len(plists), -1)
+    if strided_slots:
+        table = torch.zeros(len(plists), 3 * (width + 1), dtype=torch.int32, device=DEV)
+        table[:, : width + 1] = slots
+        slots = table[:, : width + 1]
     accepted = torch.tensor([1, 2], dtype=torch.int32, device=DEV)
     bf16 = HALF
     qkvz = torch.randn(tokens, dim + value_dim, device=DEV, dtype=bf16)  # the projection: [q, k, v, z]
@@ -279,7 +284,7 @@ def test_spec_rows_read_the_packed_projection_in_place_and_write_the_layer_outpu
         )
         got_conv, got_ssm = conv0.clone(), ssm0.clone()
         out = torch.zeros(tokens, value_heads, dv, device=DEV, dtype=bf16)
-        TreeVerify(None).forward_spec_rows(
+        TreeVerify().forward_spec_rows(
             GDNSpecRows(
                 layer_name="layers.0",
                 mixed_qkv=qkvz[:, :dim],

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: LicenseRef-Eagle-4-Source-Available
 
 """``HarnessSpeculator`` at vLLM's speculator seams (CPU): the sampler hook and its accepted-path commit, the verify
-staging, the draft prefill's ``skip_sample``, the tree-mode graph managers and the strided-kernel-block refusal."""
+staging, the draft prefill's ``skip_sample``, the tree verify's attach at load, the tree-mode graph managers and the
+strided-kernel-block refusal."""
 
 from __future__ import annotations
 
@@ -229,6 +230,37 @@ def test_tree_prefill_seeds_the_drafter_unless_told_to_skip_sampling():
     assert seeded == [2]
 
 
+# ------------------------------------------------------------------ loading
+@pytest.mark.parametrize("tree", [True, False])
+def test_the_tree_verify_is_attached_to_the_target_in_tree_mode_only(monkeypatch, tree):
+    attached, target = [], object()
+
+    class Built(Exception):
+        pass
+
+    def drafter(*args, **kwargs):
+        raise Built  # the drafter needs a real draft model; the attach must already have run
+
+    monkeypatch.setattr(_defining("load_model"), "load_model", lambda self, target_model: None)
+    monkeypatch.setattr(module, "attach_tree_verify", attached.append)
+    monkeypatch.setattr(module, "TreeDrafter", drafter)
+    speculator = _speculator(tree)
+    speculator.options = SimpleNamespace(
+        harness=SimpleNamespace(data_path=None), depth_stop_gain=None, node_top_k=4, tree_depth=3
+    )
+    speculator.draft_attn_layer_names = {"draft.attn"}
+    speculator.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={"draft.attn": object()})
+    )
+    speculator.max_num_reqs, speculator.model = 4, object()
+    if tree:
+        with pytest.raises(Built):
+            speculator.load_model(target)
+    else:
+        speculator.load_model(target)
+    assert attached == ([target] if tree else [])
+
+
 # ------------------------------------------------------------------ graph managers
 def test_tree_mode_replaces_the_draft_decode_graphs_and_needs_its_own_sampler(monkeypatch):
     built = []
@@ -239,7 +271,6 @@ def test_tree_mode_replaces_the_draft_decode_graphs_and_needs_its_own_sampler(mo
 
     monkeypatch.setattr(_defining("init_cudagraph_manager"), "init_cudagraph_manager", lambda self, mode: None)
     monkeypatch.setattr(module, "SpeculatorCudaGraphManager", Manager)
-    monkeypatch.setattr(module, "check_tree_verifiable", lambda layers: None)
     speculator = _speculator()
     speculator.vllm_config, speculator.max_num_reqs = SimpleNamespace(), 8
     speculator._groups = list
