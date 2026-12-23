@@ -3,7 +3,7 @@
 
 """``--speculative-config`` options of the ``eagle_harness`` method on vLLM.
 
-vLLM does not interpret ``SpeculativeConfig.method_config``; this module does.
+vLLM does not interpret ``SpeculativeConfig.speculator_options``; this module does.
 The keys are :class:`~eagle_harness.core.config.HarnessConfig` (same names and
 strict parsing as sglang's ``--speculative-algorithm-config``) plus three that
 sglang takes from its own server arguments, and one of the vLLM tree drafter:
@@ -31,10 +31,12 @@ sglang takes from its own server arguments, and one of the vLLM tree drafter:
 Example::
 
     --speculative-config '{"method": "eagle_harness", "model": "eagle-ai/EAGLE-4-Qwen3.8-27B",
-        "method_config": {"data_path": "/data/cost/qwen38-tp4", "max_verify_width": 32,
-                          "node_top_k": 8, "tree_depth": 12}}'
+        "speculator_options": {"data_path": "/data/cost/qwen38-tp4", "max_verify_width": 32,
+                               "node_top_k": 8, "tree_depth": 12}}'
 
-Pure Python over ``core``: no GPU and no vLLM import at module load.
+:mod:`eagle_harness.vllm.speculator_config` hands vLLM's setup of the speculative config to this module, which also
+lists the settings the harness refuses (:func:`refused_settings`). Pure Python over ``core``: no GPU and no vLLM
+import.
 """
 
 from __future__ import annotations
@@ -66,26 +68,26 @@ from eagle_harness.core.limits import (
     verify_buckets,
 )
 from eagle_harness.core.live_costs import CostKey
+from eagle_harness.models.eagle4_structure import LATENT_MOE_ARCHITECTURE, draft_moe_architecture
 
 METHOD_NAME = "eagle_harness"
-# Keys of ``method_config`` that are not HarnessConfig fields.
+# Keys of ``speculator_options`` that are not HarnessConfig fields.
 VLLM_KEYS = ("max_verify_width", "node_top_k", "tree_depth", "depth_stop_gain", "record_rounds")
 DEFAULT_NODE_TOP_K = 8
 DEFAULT_TREE_DEPTH = 12
 DERIVED = "derived"  # depth_stop_gain from the measured costs
 NATIVE_DECODE_UNSUPPORTED = (
-    "eagle_harness: the chain schedule selects native plain decode (width 0), "
-    "which requires vLLM's suspend_drafting speculator hook or its native_decode_batch_sizes field. "
-    "K=0 still extends draft KV. "
-    "Use a compatible host, run without speculative_config, or calibrate root-only width 1."
+    "eagle_harness: the chain schedule selects native target decode (width 0) at some batch size, which the harness "
+    "does not run on vLLM (K=0 still extends the draft KV). Run without speculative_config, or calibrate root-only "
+    "width 1."
 )
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
-class VllmMethodConfig:
-    """A parsed ``method_config``."""
+class VllmOptions:
+    """Parsed ``speculator_options``."""
 
     harness: HarnessConfig
     max_verify_width: int  # tree nodes including the root; K = max_verify_width - 1
@@ -110,9 +112,18 @@ def default_max_verify_width(intensity: ComputeIntensity) -> int:
     return MAX_CHAIN_VERIFY_NUM if intensity is ComputeIntensity.CHAIN else 32
 
 
-def parse_method_config(method_config: Mapping[str, Any]) -> VllmMethodConfig:
-    """Parse and validate ``SpeculativeConfig.method_config``. Unknown keys raise."""
-    data = dict(method_config)
+def speculator_options(spec_config: Any) -> Mapping[str, Any]:
+    return spec_config.speculator_options or {}
+
+
+def parse_options(spec_config: Any) -> VllmOptions:
+    """The parsed ``speculator_options`` of a ``SpeculativeConfig``."""
+    return parse_speculator_options(speculator_options(spec_config))
+
+
+def parse_speculator_options(options: Mapping[str, Any]) -> VllmOptions:
+    """Parse and validate ``SpeculativeConfig.speculator_options``. Unknown keys raise."""
+    data = dict(options)
     extra = {key: data.pop(key) for key in VLLM_KEYS if key in data}
     harness = harness_config_from_dict(data)
     chain = harness.intensity is ComputeIntensity.CHAIN
@@ -121,19 +132,19 @@ def parse_method_config(method_config: Mapping[str, Any]) -> VllmMethodConfig:
     depth = extra.get("tree_depth", MAX_CHAIN_VERIFY_NUM - 1 if chain else DEFAULT_TREE_DEPTH)
     for name, value in (("max_verify_width", width), ("node_top_k", top_k), ("tree_depth", depth)):
         if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(f"method_config.{name} must be an integer, got {value!r}.")
+            raise ValueError(f"speculator_options.{name} must be an integer, got {value!r}.")
     if width > (MAX_CHAIN_VERIFY_NUM if chain else MAX_VERIFY_NUM):
         raise NotImplementedError(f"max_verify_width={width} is not supported for {harness.intensity.value}.")
     check_shape(harness.intensity, top_k, depth, width, 1)
     gain = extra.get("depth_stop_gain", DERIVED)
     if gain not in (None, DERIVED) and (isinstance(gain, bool) or not isinstance(gain, (int, float)) or gain < 0):
-        raise ValueError(f'method_config.depth_stop_gain must be "derived", a number >= 0 or null, got {gain!r}.')
+        raise ValueError(f'speculator_options.depth_stop_gain must be "derived", a number >= 0 or null, got {gain!r}.')
     record = extra.get("record_rounds", False)
     if not isinstance(record, bool):
-        raise ValueError(f"method_config.record_rounds must be true or false, got {record!r}.")
+        raise ValueError(f"speculator_options.record_rounds must be true or false, got {record!r}.")
     if record and not harness.data_path:
-        raise ValueError("method_config.record_rounds needs a data_path to write rounds/tree.json under.")
-    return VllmMethodConfig(
+        raise ValueError("speculator_options.record_rounds needs a data_path to write rounds/tree.json under.")
+    return VllmOptions(
         harness=harness,
         max_verify_width=width,
         node_top_k=top_k,
@@ -146,12 +157,11 @@ def parse_method_config(method_config: Mapping[str, Any]) -> VllmMethodConfig:
 def verify_width_schedule(
     intensity: ComputeIntensity, max_verify_width: int, data_path: str | None = None, *, allow_unpriced: bool = False
 ) -> List[Tuple[int, int, int]]:
-    """The draft-count schedule for callers without native-decode metadata.
+    """The draft-count schedule.
 
     Trees schedule the widest verify bucket minus its root. Chains use the
-    canonical priced width minus one. A selected width zero is rejected here:
-    only configure_speculative_config can pass its separate native ranges to a
-    capable host. Unpriced chains require an explicit fixed width.
+    canonical priced width minus one; a priced width zero (native target decode)
+    raises. Unpriced chains require an explicit fixed width.
     """
     widths = _verify_widths(intensity, max_verify_width, data_path, allow_unpriced=allow_unpriced)
     if any(width == 0 for _, _, width in widths):
@@ -226,52 +236,40 @@ def aux_hidden_state_layers(draft_hf_config: Any) -> Tuple[int, ...]:
     return tuple(layer + 1 for layer in named)
 
 
-def configure_speculative_config(spec_config: Any) -> None:
-    """``SpeculativeMethodSpec.configure``: runs at the end of ``SpeculativeConfig.__post_init__``.
+def adapt_draft_hf_config(spec_config: Any) -> None:
+    """``DraftModelSpeculatorConfig.adapt_draft_model_config``: the target layers an EAGLE-4 draft reads.
+
+    The draft keeps its own architecture (vLLM's EAGLE wrapper would rename it); a native EAGLE-3 draft runs as
+    ``Eagle3ForHarness``.
+    """
+    draft = spec_config.draft_model_config.hf_config
+    architectures = set(getattr(draft, "architectures", None) or ())
+    if "LlamaForCausalLMEagle4" in architectures:
+        draft.eagle_aux_hidden_state_layer_ids = aux_hidden_state_layers(draft)
+    elif architectures & {"Eagle3LlamaForCausalLM", "LlamaForCausalLMEagle3", "LlamaForCausalLM"}:
+        # Native EAGLE3 top-level layer ids already name layer inputs.
+        draft.architectures = ["Eagle3ForHarness"]
+        spec_config.update_arch_()
+
+
+def resolve_num_speculative_tokens(spec_config: Any) -> None:
+    """``DraftModelSpeculatorConfig.resolve_num_speculative_tokens``: the batch-size schedule and K.
 
     ``num_speculative_tokens`` defaults to the widest verify the batch-size schedule runs, not to
     ``max_verify_width - 1``: vLLM reserves ``1 + num_speculative_tokens`` linear-attention state slots per request
     for the whole request, so a K no batch size verifies only costs running requests.
     """
-    parsed = parse_method_config(spec_config.method_config)
-    if parsed.node_top_k > 1 and getattr(spec_config, "native_decode_batch_sizes", None):
-        raise ValueError("eagle_harness: native decode ranges require chain mode (node_top_k=1).")
-    if spec_config.draft_model_config is not None:
-        draft = spec_config.draft_model_config.hf_config
-        if "LlamaForCausalLMEagle4" in getattr(draft, "architectures", ()):
-            draft.eagle_aux_hidden_state_layer_ids = aux_hidden_state_layers(draft)
-        elif set(getattr(draft, "architectures", ())) & {
-            "Eagle3LlamaForCausalLM",
-            "LlamaForCausalLMEagle3",
-            "LlamaForCausalLM",
-        }:
-            # Native EAGLE3 top-level layer ids already name layer inputs.
-            draft.architectures = ["Eagle3ForHarness"]
-            spec_config.update_arch_()
-    if parsed.harness.mode.uses_cost_model and spec_config.num_speculative_tokens_per_batch_size is None:
-        widths = _verify_widths(
-            parsed.harness.intensity,
-            parsed.max_verify_width,
-            parsed.harness.data_path,
-            allow_unpriced="max_verify_width" in spec_config.method_config,
-        )
-        native_ranges = _native_ranges(widths)
-        if native_ranges:
-            from eagle_harness.vllm.batch_policy import host_speculator_hooks
-
-            if "suspend_drafting" in host_speculator_hooks():
-                pass  # HarnessSpeculator.suspend_drafting answers from the same widths (native_decode_ranges)
-            elif hasattr(spec_config, "native_decode_batch_sizes"):  # the 0.1.0 release engine
-                spec_config.native_decode_batch_sizes = native_ranges
-            else:
-                raise ValueError(NATIVE_DECODE_UNSUPPORTED)
-        spec_config.num_speculative_tokens_per_batch_size = _draft_token_schedule(
-            widths, max_batch_size(parsed.harness.intensity)
-        )
-    elif parsed.node_top_k > 1 and spec_config.num_speculative_tokens_per_batch_size is None:
-        tree = measured_tree_schedule(parsed)
-        if tree is not None:
-            spec_config.num_speculative_tokens_per_batch_size = tree
+    parsed = parse_options(spec_config)
+    if spec_config.num_speculative_tokens_per_batch_size is None:
+        if parsed.harness.mode.uses_cost_model:
+            spec_config.num_speculative_tokens_per_batch_size = verify_width_schedule(
+                parsed.harness.intensity,
+                parsed.max_verify_width,
+                parsed.harness.data_path,
+                allow_unpriced="max_verify_width" in speculator_options(spec_config),
+            )
+        elif parsed.node_top_k > 1:
+            spec_config.num_speculative_tokens_per_batch_size = measured_tree_schedule(parsed)
     schedule = spec_config.num_speculative_tokens_per_batch_size
     widest = parsed.num_speculative_tokens if schedule is None else max(1, max(k for _, _, k in schedule))
     if spec_config.num_speculative_tokens is None:
@@ -279,35 +277,60 @@ def configure_speculative_config(spec_config: Any) -> None:
     elif spec_config.num_speculative_tokens not in (widest, parsed.num_speculative_tokens):
         raise ValueError(
             f"num_speculative_tokens={spec_config.num_speculative_tokens} disagrees with "
-            f"method_config.max_verify_width={parsed.max_verify_width} (they must differ by one); "
+            f"speculator_options.max_verify_width={parsed.max_verify_width} (they must differ by one); "
             "set only one of them."
         )
 
 
-def _native_ranges(widths: List[Tuple[int, int, int]]) -> List[Tuple[int, int]]:
-    return [(first, last) for first, last, width in widths if width == 0]
+def refused_settings(spec_config: Any) -> List[str]:
+    """The settings of a resolved ``SpeculativeConfig`` the harness does not serve (empty: none).
+
+    Both modes refuse verification other than the standard lossless one (the schedules price exactly that), a
+    schedule vLLM would drop, Qwen4Exp targets and a latent-MoE draft on all-to-all expert parallelism (its MoE runs
+    collectives inside conditional CUDA graphs). Tree mode also refuses what the tree verify does not cover.
+    """
+    target, parallel = spec_config.target_model_config, spec_config.target_parallel_config
+    model_type = target.hf_text_config.model_type
+    checks = [
+        (spec_config.enable_adaptive_verification, "enable_adaptive_verification"),
+        (
+            spec_config.rejection_sample_method != "standard",
+            f"rejection_sample_method={spec_config.rejection_sample_method!r}",
+        ),
+        (target.enable_trace_replay, "enable_trace_replay"),
+        (model_type.startswith("qwen4_exp"), f"a Qwen4Exp target (model_type {model_type!r})"),
+        (
+            spec_config.num_speculative_tokens_per_batch_size is not None
+            and target.is_moe
+            and parallel.data_parallel_size > 1,
+            "a batch-size schedule on a MoE target with data_parallel_size > 1, which vLLM drops",
+        ),
+        (
+            # vLLM's FusedMoEParallelConfig.use_all2all_kernels (model_executor/layers/fused_moe/config.py), which
+            # needs the process groups. The draft MoE takes the target's ParallelConfig; its sequence-parallel case
+            # needs data parallelism.
+            draft_moe_architecture(spec_config.draft_model_config.hf_config) == LATENT_MOE_ARCHITECTURE
+            and parallel.enable_expert_parallel
+            and (parallel.data_parallel_size > 1 or parallel.prefill_context_parallel_size > 1),
+            (
+                "a latent-MoE draft on all-to-all expert parallelism (enable_expert_parallel with data or prefill "
+                "context parallelism)"
+            ),
+        ),
+    ]
+    if parse_options(spec_config).node_top_k > 1:
+        checks += [
+            (parallel.pipeline_parallel_size > 1, "pipeline_parallel_size > 1 in tree mode"),
+            (parallel.decode_context_parallel_size > 1, "decode_context_parallel_size > 1 in tree mode"),
+            (parallel.use_ubatching, "microbatching (enable_dbo, ubatch_size) in tree mode"),
+            (bool(parallel.enable_batch_sharded_sampling), "enable_batch_sharded_sampling in tree mode"),
+            (spec_config.draft_sample_method == "probabilistic", "draft_sample_method='probabilistic' in tree mode"),
+            (spec_config.prefill_skip_draft_verification, "prefill_skip_draft_verification in tree mode"),
+        ]
+    return [setting for refused, setting in checks if refused]
 
 
-def native_decode_ranges(spec_config: Any) -> List[Tuple[int, int]]:
-    """The batch-size ranges where the schedule :func:`configure_speculative_config` installed decodes natively
-    (width 0); empty when it installed none or the user set the schedule. Deterministic, so the speculator in each
-    worker recomputes what configure saw."""
-    parsed = parse_method_config(spec_config.method_config)
-    if not parsed.harness.mode.uses_cost_model:
-        return []
-    widths = _verify_widths(
-        parsed.harness.intensity,
-        parsed.max_verify_width,
-        parsed.harness.data_path,
-        allow_unpriced="max_verify_width" in spec_config.method_config,
-    )
-    installed = [tuple(entry) for entry in spec_config.num_speculative_tokens_per_batch_size or ()]
-    if installed != _draft_token_schedule(widths, max_batch_size(parsed.harness.intensity)):
-        return []
-    return _native_ranges(widths)
-
-
-def measured_tree_schedule(parsed: VllmMethodConfig, key: CostKey | None = None) -> List[Tuple[int, int, int]] | None:
+def measured_tree_schedule(parsed: VllmOptions, key: CostKey | None = None) -> List[Tuple[int, int, int]] | None:
     """The static tree's draft-count schedule from served rounds under ``data_path`` (None: one width throughout)."""
     limit = max_batch_size(parsed.harness.intensity)
     widths = measured_tree_widths(parsed.harness.data_path, parsed.max_verify_width, limit, key)
@@ -332,10 +355,10 @@ def measured_tree_widths(
 
 
 def check_data_key(spec_config: Any, key: CostKey) -> None:
-    """Refuse a ``data_path`` measured on another setup: re-read what :func:`configure_speculative_config` sized the
-    schedule from, with this server's ``key``. Configure runs in the API process, which cannot name the GPU, so every
-    worker checks before it serves."""
-    parsed = parse_method_config(spec_config.method_config)
+    """Refuse a ``data_path`` measured on another setup: re-read what :func:`resolve_num_speculative_tokens` sized the
+    schedule from, with this server's ``key``. The config is resolved in the API process, which cannot name the GPU,
+    so every worker checks before it serves."""
+    parsed = parse_options(spec_config)
     harness = parsed.harness
     if harness.mode.uses_cost_model:
         _verify_widths(harness.intensity, parsed.max_verify_width, harness.data_path, allow_unpriced=True, key=key)
@@ -344,5 +367,5 @@ def check_data_key(spec_config: Any, key: CostKey) -> None:
 
 
 def num_lookahead_tokens(spec_config: Any) -> int:
-    """``SpeculativeMethodSpec.num_lookahead_tokens`` (sglang hook H5's role)."""
-    return parse_method_config(spec_config.method_config).draft_kv_lookahead
+    """``SpeculatorConfig.num_lookahead_tokens`` (sglang hook H5's role)."""
+    return parse_options(spec_config).draft_kv_lookahead

@@ -4,7 +4,7 @@
 """vLLM plugin: the EAGLE-Harness speculative method on vLLM's Model Runner V2.
 
 Registered through the ``vllm.general_plugins`` entry point (see pyproject.toml)
-and the generic hooks of vLLM branch ``eagle-hooks``; nothing in vLLM is patched.
+and vLLM's speculator hooks (:mod:`eagle_harness.vllm.adapter`); nothing in vLLM is patched.
 
 ``docs/architecture.md`` describes the package layout.
 """

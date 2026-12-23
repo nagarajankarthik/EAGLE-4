@@ -216,8 +216,8 @@ def test_every_calibration_reader_refuses_another_setup(tmp_path):
     rows = [{"batch_size": 1, "width": w, "round_us": us, "count": 10} for w, us in ((1, 900.0), (4, 1000.0))]
     save_round_times(data_path, rows)
     merge_tree_rounds(data_path, [{"batch_size": 64, "width": 16, "round_us": 48000.0, "accept": 4.0, "count": 10}])
-    chain = SimpleNamespace(method_config={"intensity": "chain_intensity", "data_path": data_path})
-    tree = SimpleNamespace(method_config={"mode": "static", "max_verify_width": 16, "data_path": data_path})
+    chain = SimpleNamespace(speculator_options={"intensity": "chain_intensity", "data_path": data_path})
+    tree = SimpleNamespace(speculator_options={"mode": "static", "max_verify_width": 16, "data_path": data_path})
     assert chain_widths(data_path, 4, 8, key=b300) == [(1, 8, 4)]
     assert load_tree_rounds(data_path, b300) == {64: {16: (48000.0, 4.0, 10)}}
     check_data_key(chain, b300)

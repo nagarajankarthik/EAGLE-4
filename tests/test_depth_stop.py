@@ -291,26 +291,27 @@ def test_round_costs_from_the_calibration_fits(tmp_path):
 
 
 def test_derived_cost_tables_fall_back_to_lossless(tmp_path, caplog):
-    from eagle_harness.vllm.config import parse_method_config
+    from eagle_harness.vllm.config import parse_speculator_options
     from eagle_harness.vllm.depth_stop import derived_cost_tables
 
     shape = {"mode": "static", "node_top_k": 4, "tree_depth": 14, "max_verify_width": 16}
-    assert derived_cost_tables(parse_method_config(shape)) is None  # no data_path
-    assert derived_cost_tables(parse_method_config({**shape, "data_path": str(tmp_path)})) is None  # no tables there
+    assert derived_cost_tables(parse_speculator_options(shape)) is None  # no data_path
+    # no tables there
+    assert derived_cost_tables(parse_speculator_options({**shape, "data_path": str(tmp_path)})) is None
     assert "lossless" in caplog.text
 
 
 def test_derived_serving_refuses_missing_prices(tmp_path):
-    from eagle_harness.vllm.config import parse_method_config
+    from eagle_harness.vllm.config import parse_speculator_options
     from eagle_harness.vllm.depth_stop import derived_cost_tables
 
-    config = parse_method_config({"data_path": str(tmp_path)})
+    config = parse_speculator_options({"data_path": str(tmp_path)})
     with pytest.raises(ValueError, match="calibrate.*depth_stop_gain"):
         derived_cost_tables(config)
 
 
 def test_derived_serving_checks_every_scheduled_shape(tmp_path):
-    from eagle_harness.vllm.config import parse_method_config
+    from eagle_harness.vllm.config import parse_speculator_options
     from eagle_harness.vllm.depth_stop import derived_cost_tables
     from tests.test_chain_width import write_tables
 
@@ -324,18 +325,18 @@ def test_derived_serving_checks_every_scheduled_shape(tmp_path):
         intervals=tuple(replace(i, draft=replace(i.draft, index=(0, 1, 2, 3))) for i in tables[1].intervals),
     )
     write_tables(str(tmp_path), tables)
-    config = parse_method_config({"data_path": str(tmp_path), "max_verify_width": 16})
+    config = parse_speculator_options({"data_path": str(tmp_path), "max_verify_width": 16})
     with pytest.raises(ValueError, match="batch size"):
         derived_cost_tables(config)
 
 
 def test_derived_serving_prices_only_the_active_user_schedule(tmp_path):
-    from eagle_harness.vllm.config import parse_method_config
+    from eagle_harness.vllm.config import parse_speculator_options
     from eagle_harness.vllm.depth_stop import derived_cost_tables, round_costs
     from tests.test_chain_width import write_tables
 
     write_tables(str(tmp_path), _table(100.0, 1300.0))
-    config = parse_method_config({"data_path": str(tmp_path)})  # reserve width 32, serve width 16
+    config = parse_speculator_options({"data_path": str(tmp_path)})  # reserve width 32, serve width 16
     tables = derived_cost_tables(config, schedule=[(1, 8, 15), (9, 512, 31)], max_batch_size=8)
     assert round_costs(tables, 8, 8, 15).rest == 1300.0
     with pytest.raises(ValueError, match="batch size 9"):

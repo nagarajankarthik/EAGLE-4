@@ -20,10 +20,10 @@ Tree mode (``node_top_k > 1``) runs one round as follows (vLLM's hooks in bracke
    writes the next verify rows (``draft_tokens`` in node order, their parents in the :class:`TreeStore`).
 
 vLLM's scheduler fixes the verify width of a step from the batch size (``num_speculative_tokens``), so the
-width is the batch-size schedule's, not a per-round choice. On a vLLM with the optional ``verify_budget`` and
-``suspend_drafting`` hooks, :class:`~eagle_harness.vllm.batch_policy.BatchPolicy` applies that width to the batch being
-verified and runs the chain schedule's native-OFF batch sizes. The draft depth is per round: a captured growth skips
-the steps whose nodes could not enter the verify set (:mod:`~eagle_harness.vllm.depth_stop`).
+width is the batch-size schedule's, not a per-round choice. On a vLLM with the optional ``verify_budget`` hook,
+:class:`~eagle_harness.vllm.batch_policy.BatchPolicy` applies that width to the batch being verified. The draft depth
+is per round: a captured growth skips the steps whose nodes could not enter the verify set
+(:mod:`~eagle_harness.vllm.depth_stop`).
 """
 
 from __future__ import annotations
@@ -42,17 +42,12 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import Specul
 from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
 
 from eagle_harness.vllm.batch_policy import BatchPolicy, host_speculator_hooks
-from eagle_harness.vllm.config import (
-    DERIVED,
-    VllmMethodConfig,
-    check_data_key,
-    native_decode_ranges,
-    parse_method_config,
-)
+from eagle_harness.vllm.config import DERIVED, VllmOptions, check_data_key, parse_options
 from eagle_harness.vllm.depth_stop import derived_cost_tables
 from eagle_harness.vllm.gdn_tree_verify import LinearStateCommit, check_tree_verifiable
 from eagle_harness.vllm.round_commit import KvCompactor, chainize
 from eagle_harness.vllm.round_recorder import ServedRoundRecorder
+from eagle_harness.vllm.speculator_config import check_tree_engine
 from eagle_harness.vllm.tree_accept import TreeRejectionSampler
 from eagle_harness.vllm.tree_drafter import TreeDrafter
 from eagle_harness.vllm.verify_layout import TreeStore, VerifyStage, set_stage
@@ -64,16 +59,16 @@ STATS_LOG_INTERVAL_S = 60.0  # how often the draft steps per round are logged (o
 class HarnessSpeculator(EagleSpeculator):
     def __init__(self, vllm_config: Any, device: Any):
         super().__init__(vllm_config, device)
-        self.method_config: VllmMethodConfig = parse_method_config(self.speculative_config.method_config)
-        self.tree_mode = self.method_config.node_top_k > 1
-        hooks = host_speculator_hooks()  # empty on the 0.1.0 release engine: neither hook below is called there
+        self.options: VllmOptions = parse_options(self.speculative_config)
+        self.tree_mode = self.options.node_top_k > 1
         self.batch_policy = BatchPolicy(
-            native_decode_ranges(self.speculative_config) if "suspend_drafting" in hooks else (),
-            self.speculative_config.num_speculative_tokens_per_batch_size if "verify_budget" in hooks else None,
+            self.speculative_config.num_speculative_tokens_per_batch_size
+            if "verify_budget" in host_speculator_hooks()
+            else None,
             self.max_num_reqs,
         )
-        self.may_suspend_drafting = bool(self.batch_policy.native_ranges)
         if self.tree_mode:
+            check_tree_engine(vllm_config)
             width = self.num_speculative_steps + 1
             self.store = TreeStore(self.max_num_reqs, width, device)
             self.stage = VerifyStage(self.max_num_reqs, self.max_num_tokens, width, device)
@@ -84,18 +79,18 @@ class HarnessSpeculator(EagleSpeculator):
             self.src_rows = self.rows.clone()  # the row each draft input takes its hidden state from
             self._bound: SimpleNamespace | None = None
             self.recorder: ServedRoundRecorder | None = None
-            if self.method_config.record_rounds:
+            if self.options.record_rounds:
                 from vllm.distributed import get_tensor_model_parallel_rank
 
                 self.recorder = ServedRoundRecorder(
-                    self.method_config.harness.data_path,
+                    self.options.harness.data_path,
                     writer=get_tensor_model_parallel_rank() == 0,
                     sync_allowed=gpu_sync_allowed,
                 )
 
     def load_model(self, target_model: Any) -> None:
         key = None
-        if self.method_config.harness.data_path:
+        if self.options.harness.data_path:
             from eagle_harness.vllm.calibrate import cost_key
 
             vc = self.vllm_config
@@ -110,18 +105,18 @@ class HarnessSpeculator(EagleSpeculator):
         if self.tree_mode:
             (self.draft_layer_name,) = self.draft_attn_layer_names
             layer = self.vllm_config.compilation_config.static_forward_context[self.draft_layer_name]
-            gain = self.method_config.depth_stop_gain
+            gain = self.options.depth_stop_gain
             self.drafter = TreeDrafter(
                 self.model,
                 layer,
-                top_k=self.method_config.node_top_k,
-                depth=self.method_config.tree_depth,
+                top_k=self.options.node_top_k,
+                depth=self.options.tree_depth,
                 max_reqs=self.max_num_reqs,
                 device=self.device,
                 min_gain=0.0 if gain == DERIVED else gain,
                 cost_tables=(
                     derived_cost_tables(
-                        self.method_config, key,
+                        self.options, key,
                         schedule=self.speculative_config.num_speculative_tokens_per_batch_size,
                         max_batch_size=self.max_num_reqs,
                     )
@@ -186,9 +181,6 @@ class HarnessSpeculator(EagleSpeculator):
         return self._bound
 
     # ------------------------------------------------------------------ per-batch policy hooks
-    def suspend_drafting(self, num_reqs: int, req_ids: Any) -> bool:
-        return self.batch_policy.suspend(num_reqs)
-
     def verify_budget(self, req_ids: Any, num_draft_tokens: Any) -> Any:
         return self.batch_policy.verified_drafts(len(req_ids), num_draft_tokens)
 
@@ -359,5 +351,5 @@ class HarnessSpeculator(EagleSpeculator):
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
         )
-        probs, tokens = self.model.candidate_topk(normed[last], self.method_config.node_top_k)
+        probs, tokens = self.model.candidate_topk(normed[last], self.options.node_top_k)
         self.drafter.seed(num_reqs, probs, tokens, hidden[last])

@@ -5,12 +5,12 @@
 
 vLLM calls :func:`register` in every process (API server, engine core, workers)
 before it resolves the speculative config. It registers the ``eagle_harness``
-speculative method, the EAGLE-4 draft architecture and the tree attention backend (``CUSTOM``) through
-vLLM's public registries; it patches nothing.
+speculative method (:class:`~eagle_harness.vllm.speculator_config.HarnessSpeculatorConfig`), the EAGLE-4 draft
+architecture and the tree attention backend (``CUSTOM``) through vLLM's public registries; it patches nothing.
 
-On a vLLM that lacks a hook (:func:`eagle_harness.vllm.adapter.missing_hooks`, including the speculative-method
-registry of branch ``eagle-hooks``) it registers nothing and logs an error with the vLLM version, the missing hooks
-and the fix (:mod:`eagle_harness.compat`); it never raises, so installing this package can never break a vLLM install.
+On a vLLM that lacks a hook (:func:`eagle_harness.vllm.adapter.missing_hooks`) it registers nothing and logs an error
+with the vLLM version, the missing hooks and the fix (:mod:`eagle_harness.compat`); it never raises, so installing this
+package can never break a vLLM install.
 """
 
 from __future__ import annotations
@@ -21,8 +21,7 @@ from eagle_harness.vllm.config import METHOD_NAME
 
 logger = logging.getLogger(__name__)
 
-SPECULATOR = "eagle_harness.vllm.speculator:HarnessSpeculator"
-GDN_TREE_VERIFY = "eagle_harness.vllm.gdn_tree_verify:create_extension"
+SPECULATOR_CONFIG = "eagle_harness.vllm.speculator_config.HarnessSpeculatorConfig"
 TREE_ATTENTION = "eagle_harness.vllm.tree_attention.TreeFlashAttentionBackend"
 DRAFT_ARCHITECTURE = "LlamaForCausalLMEagle4"
 DRAFT_MODEL = "eagle_harness.vllm.models:LlamaForCausalLMEagle4"
@@ -36,22 +35,9 @@ def register() -> bool:
     if not check_for_registration("vllm"):
         return False
 
-    from vllm.v1.spec_decode.registry import SpeculativeMethodSpec, register_speculative_method
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculative_method
 
-    from eagle_harness.vllm.config import configure_speculative_config, num_lookahead_tokens
-
-    register_speculative_method(
-        METHOD_NAME,
-        SpeculativeMethodSpec(
-            speculator_cls=SPECULATOR,
-            configure=configure_speculative_config,
-            uses_target_hidden_states=True,
-            uses_aux_hidden_states=True,
-            num_lookahead_tokens=num_lookahead_tokens,
-            linear_attn_verify_extension=GDN_TREE_VERIFY,
-            **_async_scheduling_opt_in(SpeculativeMethodSpec),
-        ),
-    )
+    register_speculative_method(METHOD_NAME, SPECULATOR_CONFIG)
 
     from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
@@ -65,15 +51,6 @@ def register() -> bool:
         ModelRegistry.register_model("Eagle3ForHarness", "eagle_harness.vllm.eagle3:Eagle3ForHarness")
     logger.info("eagle-harness: registered speculative method %s and draft %s", METHOD_NAME, DRAFT_ARCHITECTURE)
     return True
-
-
-def _async_scheduling_opt_in(spec_cls: type) -> dict:
-    """The 0.1.0 release engine runs a registered method with async scheduling only when the spec opts in; later
-    engines dropped the field (async scheduling no longer depends on the method). A round is device-only: no host
-    read between verify and the next drafts."""
-    if "supports_async_scheduling" in getattr(spec_cls, "__dataclass_fields__", {}):
-        return {"supports_async_scheduling": True}
-    return {}
 
 
 class _ThroughVllm(logging.Handler):

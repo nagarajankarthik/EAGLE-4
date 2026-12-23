@@ -11,6 +11,6 @@ mkdir -p "$COST_ROOT/rounds"
 cp "$TREE_ROUNDS" "$COST_ROOT/rounds/tree.json"
 ```
 
-Set `method_config.data_path` in the vLLM speculative configuration to `$COST_ROOT`. The measured schedule keeps verify width 16 below batch size 20 and uses width 4 from batch size 20. It does not enable native-OFF. Without `rounds/tree.json`, the configured tree width is unchanged. The packaged rounds alone are not a substitute for the calibrated target and draft costs used by the measured depth-stop policy.
+Set `speculator_options.data_path` in the vLLM speculative configuration to `$COST_ROOT`. The measured schedule keeps verify width 16 below batch size 20 and uses width 4 from batch size 20. It does not enable native-OFF. Without `rounds/tree.json`, the configured tree width is unchanged. The packaged rounds alone are not a substitute for the calibrated target and draft costs used by the measured depth-stop policy.
 
 These measurements do not select a policy for TP1, TP8, another model pair, or another GPU. To measure a different configuration, set `record_rounds: true` with a separate writable `data_path`, not this packaged directory.

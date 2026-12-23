@@ -51,7 +51,7 @@ def test_dry_run_is_shell_safe_and_writes_nothing(engine, tmp_path, capsys):
     if engine == "vllm":
         spec = json.loads(command[command.index("--speculative-config") + 1])
         assert spec["model"] == "draft with spaces"
-        assert spec["method_config"]["data_path"] == str(output)
+        assert spec["speculator_options"]["data_path"] == str(output)
     else:
         config = json.loads(command[command.index("--speculative-algorithm-config") + 1])
         assert config["mode"] == "serve"

@@ -41,7 +41,7 @@ from eagle_harness.core.chain_width import median_cost
 from eagle_harness.core.config import Mode
 from eagle_harness.core.cost_table import BatchCostTable, load_cost_tables
 from eagle_harness.core.limits import MAX_BATCH_SIZE_TREE, nearest_cost_batch_size
-from eagle_harness.vllm.config import VllmMethodConfig, verify_width_schedule
+from eagle_harness.vllm.config import VllmOptions, verify_width_schedule
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +80,7 @@ def round_costs(
 
 
 def derived_cost_tables(
-    config: VllmMethodConfig,
+    config: VllmOptions,
     key=None,
     *,
     schedule: list[tuple[int, int, int]] | None = None,

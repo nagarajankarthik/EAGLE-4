@@ -15,6 +15,7 @@ from dataclasses import asdict
 from typing import Any
 
 import torch
+from packaging.version import Version
 
 from eagle_harness.core.calibration import (
     AttentionShape,
@@ -232,10 +233,10 @@ def engine(model: str, draft: str, tp: int, width: int, chain: bool, max_num_seq
 
     load_general_plugins()
     if chain:
-        method_config = {"mode": "static", "node_top_k": 1, "tree_depth": width - 1, "max_verify_width": width}
+        options = {"mode": "static", "node_top_k": 1, "tree_depth": width - 1, "max_verify_width": width}
         backend = "FLASH_ATTN"
     else:
-        method_config = {"mode": "static", "node_top_k": 8, "tree_depth": -(-width // 8) + 1, "max_verify_width": width}
+        options = {"mode": "static", "node_top_k": 8, "tree_depth": -(-width // 8) + 1, "max_verify_width": width}
         backend = "CUSTOM"
     # vLLM's default token budget fits one full batch; a larger explicit one makes its warmup run a request longer
     # than max_model_len, past the end of the block table.
@@ -248,7 +249,7 @@ def engine(model: str, draft: str, tp: int, width: int, chain: bool, max_num_seq
         "speculative_config": {
             "method": "eagle_harness",
             "model": draft,
-            "method_config": method_config,
+            "speculator_options": options,
             **({"attention_backend": backend} if chain else {}),
         },
         **({"attention_backend": backend} if not chain else {}),
@@ -368,8 +369,16 @@ def merge(raw_paths: list[str]) -> tuple[list[dict], list[dict], int, bool, int,
     )
 
 
+def release(version: str) -> str:
+    """The release a vLLM build belongs to (``0.36.0rc1.dev496+gad4f898e4`` -> ``0.36.0rc1``): tables stay valid
+    across rebuilds of one release."""
+    parsed = Version(version)
+    return parsed.base_version + "".join(map(str, parsed.pre or ()))
+
+
 def cost_key(model: str, draft: str, tp: int, dtype: Any) -> CostKey:
-    """The setup the tables are measured on, checked by the server that loads them."""
+    """The setup the tables are measured on (the vLLM release, :func:`release`), checked by the server that loads
+    them."""
     import vllm
 
     return CostKey(
@@ -377,7 +386,7 @@ def cost_key(model: str, draft: str, tp: int, dtype: Any) -> CostKey:
         gpu_count=tp,
         model=config_digest(model),
         draft=config_digest(draft),
-        engine=f"vllm {vllm.__version__}",
+        engine=f"vllm {release(vllm.__version__)}",
         dtype=str(dtype),
     )
 

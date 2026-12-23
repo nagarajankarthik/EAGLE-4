@@ -167,10 +167,10 @@ def _staged() -> VerifyStage:
 
 
 def create_extension(vllm_config: Any) -> TreeVerify | None:
-    """``SpeculativeMethodSpec.linear_attn_verify_extension`` factory."""
-    from eagle_harness.vllm.config import parse_method_config
+    """The verify extension of the linear-attention layers: a tree verify, or None for vLLM's chain verify."""
+    from eagle_harness.vllm.config import parse_options
 
-    if parse_method_config(vllm_config.speculative_config.method_config).node_top_k == 1:
+    if parse_options(vllm_config.speculative_config).node_top_k == 1:
         return None  # a chain is vLLM's own verify
     return TreeVerify(vllm_config)
 

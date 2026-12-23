@@ -1,16 +1,17 @@
 # Copyright 2026 Eagle AI Corp.
 # SPDX-License-Identifier: LicenseRef-Eagle-4-Source-Available
 
-"""The vLLM plugin: registration, method_config parsing, the verify schedule, hook map.
+"""The vLLM plugin: registration, speculator_options parsing, the verify schedule, refusals, hook map.
 
-CPU only. Needs vLLM with the speculative-method hooks (branch ``eagle-hooks``)
-importable; without them the module is skipped (the plugin itself then switches
-itself off, which ``test_register_is_off_without_the_vllm_hooks`` covers).
+CPU only. Needs a vLLM with the custom speculator registry importable; without it the module is skipped (the plugin
+itself then switches itself off, which ``test_register_is_off_without_the_vllm_hooks`` covers).
 """
 
 from __future__ import annotations
 
+import copy
 import inspect
+import json
 import logging
 import sys
 from importlib.metadata import PackageNotFoundError, distribution, entry_points
@@ -19,13 +20,15 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("vllm.v1.spec_decode.registry")
+pytest.importorskip("vllm.v1.worker.gpu.spec_decode.speculator_config")
 
 import vllm  # noqa: E402
-from vllm.config import SpeculativeConfig, VllmConfig  # noqa: E402
+from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig  # noqa: E402
+from vllm.config.speculative import validate_and_normalize_dynamic_sd_schedule  # noqa: E402
 from vllm.model_executor.models.registry import ModelRegistry  # noqa: E402
-from vllm.v1.spec_decode import registry as vllm_registry  # noqa: E402
-from vllm.v1.spec_decode.dynamic.utils import validate_and_normalize_dynamic_sd_schedule  # noqa: E402
+from vllm.utils.import_utils import resolve_obj_by_qualname  # noqa: E402
+from vllm.v1.worker.gpu.spec_decode import speculator_config as vllm_registry  # noqa: E402
+from vllm.v1.worker.gpu.spec_decode.eagle.config import Eagle3SpeculatorConfig  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator, DraftModelSpeculator  # noqa: E402
 
 from eagle_harness.core.limits import ComputeIntensity  # noqa: E402
@@ -33,41 +36,88 @@ from eagle_harness.vllm import plugin  # noqa: E402
 from eagle_harness.vllm.adapter import HOOK_MAP  # noqa: E402
 from eagle_harness.vllm.config import (  # noqa: E402
     METHOD_NAME,
-    num_lookahead_tokens,
-    parse_method_config,
+    parse_speculator_options,
+    refused_settings,
     verify_width_schedule,
 )
+from eagle_harness.vllm.speculator_config import HarnessSpeculatorConfig, check_tree_engine  # noqa: E402
 
 COST = {"data_path": "/nonexistent/cost-data"}
 STATIC = {"mode": "static"}
 CHAIN = {"mode": "static", "node_top_k": 1, "tree_depth": 5, "max_verify_width": 6}
+TINY_LLAMA = {
+    "model_type": "llama",
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 4,
+    "num_hidden_layers": 2,
+    "vocab_size": 1000,
+    "max_position_embeddings": 4096,
+    "torch_dtype": "bfloat16",
+}
+AUX_LAYERS = [0, 1]  # the target layers whose output the draft reads
 
 
 @pytest.fixture
 def registered():
-    snapshot = dict(vllm_registry._REGISTRY)
-    vllm_registry._REGISTRY.pop(METHOD_NAME, None)
+    snapshot = dict(vllm_registry._CUSTOM_CONFIGS)
+    vllm_registry._CUSTOM_CONFIGS.pop(METHOD_NAME, None)
     assert plugin.register() is True
-    yield vllm_registry.get_speculative_method(METHOD_NAME)
-    vllm_registry._REGISTRY.clear()
-    vllm_registry._REGISTRY.update(snapshot)
+    yield vllm_registry.get_custom_speculator_config_class(METHOD_NAME)
+    vllm_registry._CUSTOM_CONFIGS.clear()
+    vllm_registry._CUSTOM_CONFIGS.update(snapshot)
+
+
+@pytest.fixture(scope="module")
+def checkpoints(tmp_path_factory):
+    """A tiny Llama target (its ``ModelConfig``) and the directory of a tiny EAGLE-4 draft for it."""
+    root = tmp_path_factory.mktemp("checkpoints")
+
+    def write(name: str, **config) -> str:
+        (root / name).mkdir()
+        (root / name / "config.json").write_text(json.dumps({**TINY_LLAMA, **config}))
+        return str(root / name)
+
+    target = write("target", architectures=["LlamaForCausalLM"])
+    draft = write(
+        "draft",
+        architectures=["LlamaForCausalLMEagle4"],
+        num_hidden_layers=1,
+        eagle_config={"eagle_aux_hidden_state_layer_ids": AUX_LAYERS},
+    )
+    return SimpleNamespace(target=ModelConfig(model=target, skip_tokenizer_init=True), draft=draft)
+
+
+@pytest.fixture
+def make_spec(registered, checkpoints):
+    """``SpeculativeConfig(method="eagle_harness", ...)`` on the tiny checkpoints."""
+
+    def make(options, *, parallel=None, target=None, **fields):
+        return SpeculativeConfig(
+            method=METHOD_NAME,
+            model=checkpoints.draft,
+            target_model_config=target or checkpoints.target,
+            target_parallel_config=parallel or ParallelConfig(),
+            speculator_options=options,
+            **fields,
+        )
+
+    return make
 
 
 # ------------------------------------------------------------------ registration
 def test_register_adds_the_method(registered):
-    assert registered.speculator_cls == "eagle_harness.vllm.speculator:HarnessSpeculator"
-    assert registered.uses_target_hidden_states is True
-    assert registered.uses_aux_hidden_states is True
-    if "supports_async_scheduling" in vllm_registry.SpeculativeMethodSpec.__dataclass_fields__:  # 0.1.0 engine
-        assert registered.supports_async_scheduling is True
-    assert registered.configure is not None
-    assert registered.num_lookahead_tokens is num_lookahead_tokens
-    assert registered.linear_attn_verify_extension == "eagle_harness.vllm.gdn_tree_verify:create_extension"
+    assert registered is HarnessSpeculatorConfig and issubclass(registered, Eagle3SpeculatorConfig)
+    assert registered.base_method == "eagle3"
+    assert registered.speculator_class == "eagle_harness.vllm.speculator.HarnessSpeculator"
+    assert registered.supported_options == {"speculator_options"}
+    assert registered.uses_target_hidden_states and not registered.supports_watermarking
 
 
 def test_register_is_idempotent(registered):
     assert plugin.register() is True
-    assert vllm_registry.get_speculative_method(METHOD_NAME) == registered
+    assert vllm_registry.get_custom_speculator_config_class(METHOD_NAME) is registered
 
 
 def test_register_adds_the_draft_architecture(registered):
@@ -76,15 +126,23 @@ def test_register_adds_the_draft_architecture(registered):
 
 def test_register_is_off_without_the_vllm_hooks(monkeypatch):
     # An import of the registry module fails, as on a vLLM without the hooks.
-    monkeypatch.setitem(sys.modules, "vllm.v1.spec_decode.registry", None)
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.spec_decode.speculator_config", None)
     assert plugin.register() is False
 
 
 def test_speculator_class_resolves(registered):
     from eagle_harness.vllm.speculator import HarnessSpeculator
 
-    assert registered.resolve_speculator_cls() is HarnessSpeculator
+    assert resolve_obj_by_qualname(registered.speculator_class) is HarnessSpeculator
     assert issubclass(HarnessSpeculator, DraftModelSpeculator)
+
+
+def test_overrides_name_vllm_attributes():
+    """Every attribute the config sets overrides one of vLLM's: a renamed vLLM seam would otherwise go unused."""
+    ours = [name for name in vars(HarnessSpeculatorConfig) if not name.startswith("__")]
+    assert ours
+    for name in ours:
+        assert any(name in vars(base) for base in HarnessSpeculatorConfig.__mro__[1:]), name
 
 
 def test_entry_point_is_declared():
@@ -107,9 +165,9 @@ def test_installed_entry_point_is_found_by_vllm():
     assert load_plugins_by_group("vllm.general_plugins")["eagle_harness"] is plugin.register
 
 
-# ------------------------------------------------------------------ method_config
+# ------------------------------------------------------------------ speculator_options
 def test_parse_defaults():
-    parsed = parse_method_config(COST)
+    parsed = parse_speculator_options(COST)
     assert parsed.harness.data_path == COST["data_path"]
     assert parsed.max_verify_width == 32 and parsed.num_speculative_tokens == 31
     assert (parsed.node_top_k, parsed.tree_depth) == (8, 12)
@@ -118,24 +176,24 @@ def test_parse_defaults():
 
 
 def test_parse_chain_defaults():
-    parsed = parse_method_config({**COST, "intensity": "chain_intensity"})
+    parsed = parse_speculator_options({**COST, "intensity": "chain_intensity"})
     assert (parsed.max_verify_width, parsed.node_top_k, parsed.tree_depth) == (16, 1, 15)
     assert parsed.draft_kv_lookahead == 16  # a chain verifies its 15 drafts plus the root
 
 
 def test_parse_overrides():
-    parsed = parse_method_config({**COST, "max_verify_width": 64, "node_top_k": 4, "tree_depth": 10})
+    parsed = parse_speculator_options({**COST, "max_verify_width": 64, "node_top_k": 4, "tree_depth": 10})
     assert parsed.num_speculative_tokens == 63
     assert parsed.draft_kv_lookahead == 64  # the 64 verify rows beat the 40 draft slots
 
 
 def test_parse_depth_stop_gain():
-    assert parse_method_config(COST).depth_stop_gain == "derived"  # default: the measured cost of a step
-    assert parse_method_config({**COST, "depth_stop_gain": "derived"}).depth_stop_gain == "derived"
-    assert parse_method_config({**COST, "depth_stop_gain": 0}).depth_stop_gain == 0.0  # override: lossless
-    assert parse_method_config({**COST, "depth_stop_gain": 0.05}).depth_stop_gain == 0.05
-    assert parse_method_config({**COST, "depth_stop_gain": 1}).depth_stop_gain == 1.0
-    assert parse_method_config({**COST, "depth_stop_gain": None}).depth_stop_gain is None  # always tree_depth
+    assert parse_speculator_options(COST).depth_stop_gain == "derived"  # default: the measured cost of a step
+    assert parse_speculator_options({**COST, "depth_stop_gain": "derived"}).depth_stop_gain == "derived"
+    assert parse_speculator_options({**COST, "depth_stop_gain": 0}).depth_stop_gain == 0.0  # override: lossless
+    assert parse_speculator_options({**COST, "depth_stop_gain": 0.05}).depth_stop_gain == 0.05
+    assert parse_speculator_options({**COST, "depth_stop_gain": 1}).depth_stop_gain == 1.0
+    assert parse_speculator_options({**COST, "depth_stop_gain": None}).depth_stop_gain is None  # always tree_depth
 
 
 @pytest.mark.parametrize(
@@ -154,7 +212,16 @@ def test_parse_depth_stop_gain():
 )
 def test_parse_rejects(bad, error):
     with pytest.raises(error):
-        parse_method_config(bad)
+        parse_speculator_options(bad)
+
+
+def test_record_rounds_needs_a_data_path():
+    assert parse_speculator_options({"mode": "static", "record_rounds": True, "data_path": "/x"}).record_rounds is True
+    assert parse_speculator_options({"mode": "static"}).record_rounds is False
+    with pytest.raises(ValueError, match="record_rounds"):
+        parse_speculator_options({"mode": "static", "record_rounds": True})
+    with pytest.raises(ValueError, match="record_rounds"):
+        parse_speculator_options({"mode": "static", "record_rounds": "yes", "data_path": "/x"})
 
 
 # ------------------------------------------------------------------ schedule
@@ -181,9 +248,8 @@ def test_schedule_follows_the_verify_buckets():
 
 
 def test_chain_schedule_is_derived_from_the_tables_and_the_profile(tmp_path):
-    from tests.test_chain_width import _table, write_tables
-
     from eagle_harness.core.chain_width import save_accept_profile
+    from tests.test_chain_width import _table, write_tables
 
     write_tables(
         str(tmp_path), {1: _table(1, lambda w: 5000.0 + w, 20.0), 512: _table(512, lambda w: 3000.0 * w, 300.0)}
@@ -202,37 +268,55 @@ def test_chain_schedule_is_derived_from_the_tables_and_the_profile(tmp_path):
 
 
 # ------------------------------------------------------------------ SpeculativeConfig
-def test_speculative_config_is_configured_by_the_method(registered):
-    config = SpeculativeConfig(method=METHOD_NAME, method_config={**COST, "max_verify_width": 64})
+def test_speculative_config_is_configured_by_the_method(make_spec):
+    config = make_spec({**COST, "max_verify_width": 64})
+    assert (config.method, config.custom_method) == ("eagle3", METHOD_NAME)
+    assert type(config.speculator_config) is HarnessSpeculatorConfig
     assert config.num_speculative_tokens == 63
     assert config.num_speculative_tokens_per_batch_size[0] == (1, 8, 63)
-    assert config.method_config["max_verify_width"] == 64
-    assert config.use_eagle() is True
+    assert config.speculator_options["max_verify_width"] == 64
+    assert config.uses_target_hidden_states and config.uses_aux_hidden_states
 
 
-def test_num_speculative_tokens_is_the_widest_scheduled_verify(registered, tmp_path):
+def test_adapt_keeps_eagle4_arch(make_spec):
+    """vLLM's EAGLE-3 setup would wrap the draft config and rename the architecture; the harness keeps it and names
+    the layers vLLM captures (the input of the layer after each one the checkpoint names)."""
+    draft = make_spec(STATIC).draft_model_config
+    assert draft.architectures == ["LlamaForCausalLMEagle4"]
+    assert draft.hf_config.eagle_aux_hidden_state_layer_ids == tuple(layer + 1 for layer in AUX_LAYERS)
+
+
+def test_a_draft_model_is_required(registered, checkpoints):
+    with pytest.raises(ValueError, match="needs the draft checkpoint"):
+        SpeculativeConfig(
+            method=METHOD_NAME,
+            target_model_config=checkpoints.target,
+            target_parallel_config=ParallelConfig(),
+            speculator_options=STATIC,
+        )
+
+
+def test_num_speculative_tokens_is_the_widest_scheduled_verify(make_spec, tmp_path):
     # vLLM reserves 1 + K state slots per request: K is the widest chain the measured costs ever pick, not 15.
-    from tests.test_chain_width import _table, write_tables
-
     from eagle_harness.core.chain_width import save_accept_profile
+    from tests.test_chain_width import _table, write_tables
 
     write_tables(str(tmp_path), {1: _table(1, lambda w: 5000.0 + w, 20.0)})
     save_accept_profile(str(tmp_path), 1000, [900 - 50 * d for d in range(7)])  # measured up to width 8
     chain = {"mode": "serve", "intensity": "chain_intensity", "data_path": str(tmp_path)}
-    config = SpeculativeConfig(method=METHOD_NAME, method_config=chain)
+    config = make_spec(chain)
     assert config.num_speculative_tokens_per_batch_size[0] == (1, 512, 7)
     assert config.num_speculative_tokens == 7
     # A config re-created with the derived K (e.g. copied to another process) still validates.
-    again = SpeculativeConfig(
-        method=METHOD_NAME,
-        method_config=chain,
+    again = make_spec(
+        chain,
         num_speculative_tokens=7,
         num_speculative_tokens_per_batch_size=config.num_speculative_tokens_per_batch_size,
     )
     assert again.num_speculative_tokens == 7
 
 
-def test_served_costs_choose_no_drafts_without_overreserving(registered, tmp_path):
+def test_served_costs_choose_no_drafts_without_overreserving(make_spec, tmp_path):
     from eagle_harness.core.chain_width import save_accept_profile, save_round_times
 
     save_accept_profile(str(tmp_path), 100, [90, 80, 70])
@@ -245,62 +329,37 @@ def test_served_costs_choose_no_drafts_without_overreserving(registered, tmp_pat
             {"batch_size": 512, "width": 4, "round_us": 4000, "count": 10},
         ],
     )
-    config = SpeculativeConfig(
-        method=METHOD_NAME,
-        method_config={"mode": "serve", "intensity": "chain_intensity", "data_path": str(tmp_path)},
-    )
+    config = make_spec({"mode": "serve", "intensity": "chain_intensity", "data_path": str(tmp_path)})
     assert config.num_speculative_tokens == 3
     schedule = config.num_speculative_tokens_per_batch_size
     assert next(k for first, last, k in schedule if first <= 1 <= last) == 3
     assert next(k for first, last, k in schedule if first <= 512 <= last) == 0
 
 
-def test_native_schedule_survives_real_speculative_config_serialization(registered, tmp_path):
-    import json
-    from tests.test_chain_no_spec import _native_schedule_config
-
-    if not hasattr(SpeculativeConfig, "native_decode_batch_sizes"):
-        pytest.skip("Host lacks the optional native-decode capability")
-    expected = _native_schedule_config(tmp_path)
-    config = SpeculativeConfig(method=METHOD_NAME, method_config=expected.method_config)
-    assert config.native_decode_batch_sizes == expected.native_decode_batch_sizes
-    fields = (
-        "method",
-        "method_config",
-        "num_speculative_tokens",
-        "num_speculative_tokens_per_batch_size",
-        "native_decode_batch_sizes",
-    )
-    again = SpeculativeConfig(**json.loads(json.dumps({name: getattr(config, name) for name in fields})))
-    assert again.native_decode_batch_sizes == config.native_decode_batch_sizes
-    assert again.num_speculative_tokens_per_batch_size == config.num_speculative_tokens_per_batch_size
-
-
-def test_trees_refuse_native_decode_ranges(registered):
-    if not hasattr(SpeculativeConfig, "native_decode_batch_sizes"):
-        pytest.skip("Host lacks the optional native-decode capability")
-    with pytest.raises(ValueError, match="native decode.*chain"):
-        SpeculativeConfig(method=METHOD_NAME, method_config=STATIC, native_decode_batch_sizes=[(1, 64)])
-
-
-def test_static_mode_has_no_batch_schedule(registered):
-    config = SpeculativeConfig(method=METHOD_NAME, method_config=STATIC)
+def test_static_mode_has_no_batch_schedule(make_spec):
+    config = make_spec(STATIC)
     assert config.num_speculative_tokens == 31
     assert config.num_speculative_tokens_per_batch_size is None
 
 
-def test_measured_tree_rounds_narrow_only_the_losing_batch_sizes(registered, tmp_path):
+def _tree_round(bs, width, round_us, accept):
+    return {"batch_size": bs, "width": width, "round_us": round_us, "accept": accept, "count": 50}
+
+
+TREE_ROUNDS = [
+    _tree_round(8, 16, 12_500, 4.43),
+    _tree_round(8, 4, 9_000, 2.9),
+    _tree_round(64, 16, 47_900, 3.96),
+    _tree_round(64, 4, 20_000, 2.9),
+]
+
+
+def test_measured_tree_rounds_narrow_only_the_losing_batch_sizes(make_spec, tmp_path):
     from eagle_harness.core.chain_width import merge_tree_rounds
 
-    def row(bs, width, round_us, accept):
-        return {"batch_size": bs, "width": width, "round_us": round_us, "accept": accept, "count": 50}
-
-    merge_tree_rounds(
-        str(tmp_path),
-        [row(8, 16, 12_500, 4.43), row(8, 4, 9_000, 2.9), row(64, 16, 47_900, 3.96), row(64, 4, 20_000, 2.9)],
-    )
+    merge_tree_rounds(str(tmp_path), TREE_ROUNDS)
     tree = {"mode": "static", "node_top_k": 4, "tree_depth": 14, "max_verify_width": 16, "data_path": str(tmp_path)}
-    config = SpeculativeConfig(method=METHOD_NAME, method_config=tree)
+    config = make_spec(tree)
     schedule = config.num_speculative_tokens_per_batch_size
     assert schedule is not None, "measured rounds must give the tree a batch-size schedule"
     assert validate_and_normalize_dynamic_sd_schedule(schedule) == schedule
@@ -308,23 +367,17 @@ def test_measured_tree_rounds_narrow_only_the_losing_batch_sizes(registered, tmp
     assert (k_at(1), k_at(8), k_at(64), k_at(512)) == (15, 15, 3, 3)
     assert config.num_speculative_tokens == 15
     # The same tree without measured rounds keeps one width (the release default).
-    plain = SpeculativeConfig(method=METHOD_NAME, method_config={**tree, "data_path": str(tmp_path / "none")})
+    plain = make_spec({**tree, "data_path": str(tmp_path / "none")})
     assert plain.num_speculative_tokens_per_batch_size is None
 
 
-def test_measured_tree_rounds_cap_the_serve_mode_buckets(registered, tmp_path):
+def test_measured_tree_rounds_cap_the_serve_mode_buckets(make_spec, tmp_path):
     from eagle_harness.core.chain_width import merge_tree_rounds
 
-    def row(bs, width, round_us, accept):
-        return {"batch_size": bs, "width": width, "round_us": round_us, "accept": accept, "count": 50}
-
     tree = {"mode": "serve", "node_top_k": 4, "tree_depth": 14, "max_verify_width": 16, "data_path": str(tmp_path)}
-    unmeasured = SpeculativeConfig(method=METHOD_NAME, method_config=tree).num_speculative_tokens_per_batch_size
-    merge_tree_rounds(
-        str(tmp_path),
-        [row(8, 16, 12_500, 4.43), row(8, 4, 9_000, 2.9), row(64, 16, 47_900, 3.96), row(64, 4, 20_000, 2.9)],
-    )
-    config = SpeculativeConfig(method=METHOD_NAME, method_config=tree)
+    unmeasured = make_spec(tree).num_speculative_tokens_per_batch_size
+    merge_tree_rounds(str(tmp_path), TREE_ROUNDS)
+    config = make_spec(tree)
     schedule = config.num_speculative_tokens_per_batch_size
     assert validate_and_normalize_dynamic_sd_schedule(schedule) == schedule
 
@@ -339,43 +392,196 @@ def test_measured_tree_rounds_cap_the_serve_mode_buckets(registered, tmp_path):
     assert config.num_speculative_tokens == max(k for _, _, k in schedule)
 
 
-def test_record_rounds_needs_a_data_path():
-    assert parse_method_config({"mode": "static", "record_rounds": True, "data_path": "/x"}).record_rounds is True
-    assert parse_method_config({"mode": "static"}).record_rounds is False
-    with pytest.raises(ValueError, match="record_rounds"):
-        parse_method_config({"mode": "static", "record_rounds": True})
-    with pytest.raises(ValueError, match="record_rounds"):
-        parse_method_config({"mode": "static", "record_rounds": "yes", "data_path": "/x"})
-
-
-def test_user_schedule_wins(registered):
+def test_user_schedule_wins(make_spec):
     mine = [(1, 4, 7)]
-    config = SpeculativeConfig(method=METHOD_NAME, method_config=COST, num_speculative_tokens_per_batch_size=mine)
-    assert config.num_speculative_tokens_per_batch_size == mine
+    assert make_spec(COST, num_speculative_tokens_per_batch_size=mine).num_speculative_tokens_per_batch_size == mine
 
 
-def test_explicit_num_speculative_tokens_must_agree(registered):
-    ok = SpeculativeConfig(method=METHOD_NAME, method_config=COST, num_speculative_tokens=31)
-    assert ok.num_speculative_tokens == 31
+def test_explicit_num_speculative_tokens_must_agree(make_spec):
+    assert make_spec(COST, num_speculative_tokens=31).num_speculative_tokens == 31
     with pytest.raises(ValueError, match="disagrees"):
-        SpeculativeConfig(method=METHOD_NAME, method_config=COST, num_speculative_tokens=8)
+        make_spec(COST, num_speculative_tokens=8)
 
 
-def test_typo_in_method_config_fails_at_config_time(registered):
+def test_typo_in_speculator_options_fails_at_config_time(make_spec):
     with pytest.raises(ValueError, match="tre_depth"):
-        SpeculativeConfig(method=METHOD_NAME, method_config={**COST, "tre_depth": 3})
+        make_spec({**COST, "tre_depth": 3})
 
 
-def test_lookahead_reaches_the_vllm_config(registered):
-    config = SpeculativeConfig(method=METHOD_NAME, method_config=COST)
-    fake = SimpleNamespace(speculative_config=config, num_speculative_tokens=config.num_speculative_tokens)
-    assert VllmConfig.num_lookahead_tokens.fget(fake) == 96
+def test_lookahead_reaches_the_vllm_config(make_spec):
+    config = make_spec(COST)
+    assert VllmConfig.num_lookahead_tokens.fget(SimpleNamespace(speculative_config=config)) == 96
 
 
-def test_the_method_name_is_unknown_before_the_plugin_runs(monkeypatch):
-    monkeypatch.delitem(vllm_registry._REGISTRY, METHOD_NAME, raising=False)
-    with pytest.raises(ValueError, match="Unknown speculative method"):
-        SpeculativeConfig(method=METHOD_NAME, method_config=STATIC)
+def test_the_method_name_is_unknown_before_the_plugin_runs(checkpoints, monkeypatch):
+    monkeypatch.delitem(vllm_registry._CUSTOM_CONFIGS, METHOD_NAME, raising=False)
+    with pytest.raises(ValueError, match=METHOD_NAME):
+        SpeculativeConfig(
+            method=METHOD_NAME,
+            model=checkpoints.draft,
+            target_model_config=checkpoints.target,
+            target_parallel_config=ParallelConfig(),
+            speculator_options=STATIC,
+        )
+
+
+# ------------------------------------------------------------------ refusals
+def test_vllm_refuses_options_the_method_does_not_list(make_spec):
+    with pytest.raises(ValueError, match="draft_early_exit is not supported"):
+        make_spec(STATIC, draft_early_exit=True)
+
+
+@pytest.mark.parametrize(
+    "options, fields, refused",
+    [
+        (CHAIN, {"enable_adaptive_verification": True}, "enable_adaptive_verification"),
+        (STATIC, {"enable_adaptive_verification": True}, "enable_adaptive_verification"),
+        (CHAIN, {"rejection_sample_method": "block"}, "rejection_sample_method='block'"),
+        (STATIC, {"parallel": ParallelConfig(pipeline_parallel_size=2)}, "pipeline_parallel_size > 1 in tree mode"),
+        (
+            STATIC,
+            {"parallel": ParallelConfig(tensor_parallel_size=2, decode_context_parallel_size=2)},
+            "decode_context_parallel_size > 1 in tree mode",
+        ),
+        (STATIC, {"parallel": ParallelConfig(enable_dbo=True)}, "microbatching"),
+        (
+            STATIC,
+            {"parallel": ParallelConfig(tensor_parallel_size=2, enable_batch_sharded_sampling=True)},
+            "enable_batch_sharded_sampling in tree mode",
+        ),
+        (STATIC, {"draft_sample_method": "probabilistic"}, "draft_sample_method='probabilistic' in tree mode"),
+        (STATIC, {"prefill_skip_draft_verification": True}, "prefill_skip_draft_verification in tree mode"),
+    ],
+)
+def test_apply_options_refuses(make_spec, options, fields, refused):
+    with pytest.raises(ValueError, match=f"{METHOD_NAME} does not support .*{refused}"):
+        make_spec(options, **fields)
+
+
+def test_trace_replay_is_refused(make_spec, checkpoints):
+    target = copy.copy(checkpoints.target)
+    target.enable_trace_replay = True
+    with pytest.raises(ValueError, match="enable_trace_replay"):
+        make_spec(CHAIN, target=target)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"parallel": ParallelConfig(pipeline_parallel_size=2)},
+        {"draft_sample_method": "probabilistic"},
+        {"prefill_skip_draft_verification": True},
+    ],
+)
+def test_chains_serve_what_only_trees_refuse(make_spec, fields):
+    make_spec(CHAIN, **fields)
+
+
+def _resolved(spec, *, model_type="llama", is_moe=False, draft=None, **parallel):
+    """``spec`` with another target text model type, MoE flag, draft config or target parallel config."""
+    spec = copy.copy(spec)
+    spec.target_model_config = SimpleNamespace(
+        enable_trace_replay=False, is_moe=is_moe, hf_text_config=SimpleNamespace(model_type=model_type)
+    )
+    spec.target_parallel_config = ParallelConfig(**parallel)
+    if draft is not None:
+        spec.draft_model_config = SimpleNamespace(hf_config=draft)
+    return spec
+
+
+@pytest.mark.parametrize("options", [CHAIN, STATIC], ids=["chain", "tree"])
+def test_qwen4exp_targets_are_refused_by_model_type(make_spec, options, tmp_path):
+    """Keyed on the resolved model type, so the ``Qwen4MoeForConditionalGeneration`` alias is refused too."""
+    from vllm.transformers_utils.config import get_config
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"]})
+    )
+    model_type = get_config(str(tmp_path), trust_remote_code=False).get_text_config().model_type
+    assert model_type == "qwen4_exp_text"
+    spec = make_spec(options)
+    assert refused_settings(_resolved(spec)) == []
+    refused = f"a Qwen4Exp target (model_type {model_type!r})"
+    assert refused_settings(_resolved(spec, model_type=model_type)) == [refused]
+
+
+def test_moe_targets_with_data_parallelism_refuse_a_schedule(make_spec):
+    """vLLM drops a batch-size schedule there, which the speculator's cost tables and policy were sized from."""
+    scheduled = make_spec(COST)
+    assert scheduled.num_speculative_tokens_per_batch_size is not None
+    assert refused_settings(_resolved(scheduled, is_moe=True, data_parallel_size=2))
+    assert not refused_settings(_resolved(scheduled, is_moe=False, data_parallel_size=2))
+    assert not refused_settings(_resolved(scheduled, is_moe=True))
+    assert not refused_settings(_resolved(make_spec(STATIC), is_moe=True, data_parallel_size=2))
+
+
+@pytest.mark.parametrize(
+    "parallel",
+    [
+        {"tensor_parallel_size": 4},
+        {"tensor_parallel_size": 4, "enable_expert_parallel": True},
+        {"data_parallel_size": 2},
+        {"data_parallel_size": 2, "enable_expert_parallel": True},
+        {"tensor_parallel_size": 2, "data_parallel_size": 2, "enable_expert_parallel": True},
+        {"prefill_context_parallel_size": 2, "enable_expert_parallel": True},
+    ],
+    ids=["tp", "tp-ep", "dp", "dp-ep", "tp-dp-ep", "pcp-ep"],
+)
+def test_latent_moe_drafts_are_refused_exactly_on_all2all_kernels(make_spec, parallel):
+    """Matches vLLM's own rule (``FusedMoEParallelConfig.use_all2all_kernels``) for the MoE built on these sizes."""
+    import transformers
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+    config = ParallelConfig(**parallel)
+    tp, dp, pcp = config.tensor_parallel_size, config.data_parallel_size, config.prefill_context_parallel_size
+    use_ep = dp * pcp * tp > 1 and config.enable_expert_parallel
+    moe = FusedMoEParallelConfig(
+        tp_size=1 if use_ep else tp,
+        pcp_size=pcp,
+        dp_size=dp,
+        ep_size=tp if use_ep else 1,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        sp_size=tp if config.use_sequence_parallel_moe else 1,
+        use_ep=use_ep,
+        all2all_backend=config.all2all_backend,
+        enable_eplb=False,
+    )
+    spec = make_spec(CHAIN)
+    latent = _resolved(spec, draft=transformers.LlamaConfig(**NEMOTRON35_DRAFT), **parallel)
+    assert bool(refused_settings(latent)) == moe.use_all2all_kernels
+    assert not refused_settings(_resolved(spec, **parallel))  # a dense draft runs no MoE collectives
+
+
+@pytest.mark.parametrize(
+    "change, refused",
+    [
+        ({}, None),
+        ({"kv_transfer_config": object()}, "a KV connector or KV offloading"),
+        ({"aux_output_config": SimpleNamespace(enabled=True)}, "auxiliary outputs"),
+        ({"use_replayssm": True}, "ReplaySSM"),
+        ({"cache_dtype": "fp8"}, "a quantized KV cache"),
+        ({"cuda": False}, "a platform other than CUDA"),
+    ],
+)
+def test_tree_engine_refusals(monkeypatch, change, refused):
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(type(current_platform), "is_cuda", lambda self: change.get("cuda", True))
+    config = SimpleNamespace(
+        kv_transfer_config=change.get("kv_transfer_config"),
+        aux_output_config=change.get("aux_output_config", SimpleNamespace(enabled=False)),
+        cache_config=SimpleNamespace(
+            use_replayssm=change.get("use_replayssm", False), cache_dtype=change.get("cache_dtype", "auto")
+        ),
+    )
+    if refused is None:
+        check_tree_engine(config)
+    else:
+        with pytest.raises(ValueError, match=f"does not support {refused}.* in tree mode"):
+            check_tree_engine(config)
 
 
 # ------------------------------------------------------------------ hook map
@@ -405,24 +611,13 @@ def test_register_refuses_a_vllm_without_a_mapped_hook(monkeypatch):
     assert "Fix: install vllm with the eagle-harness hooks" in message
 
 
-@pytest.mark.parametrize("has_field", [True, False], ids=["release-0.1.0", "review-head"])
-def test_async_scheduling_opt_in_only_where_the_engine_has_the_field(has_field):
-    import dataclasses
-
-    fields = [("speculator_cls", str)] + ([("supports_async_scheduling", bool, False)] if has_field else [])
-    spec_cls = dataclasses.make_dataclass("Spec", fields)
-    opt_in = plugin._async_scheduling_opt_in(spec_cls)
-    assert opt_in == ({"supports_async_scheduling": True} if has_field else {})
-    spec_cls("x", **opt_in)  # the engine's spec accepts what the plugin passes
-
-
 def test_hook_map_statuses_are_known():
     assert {use.status for use in HOOK_MAP} == {"cpu", "gpu", "none"}
     assert all(not use.hook for use in HOOK_MAP if use.status == "none")
 
 
 # ------------------------------------------------------------------ skeleton honesty
-SPECULATOR_HOOKS = ("make_rejection_sampler", "prepare_verify_inputs", "post_accept")
+SPECULATOR_HOOKS = ("prepare_verify_inputs",)
 
 
 @pytest.mark.parametrize("name", SPECULATOR_HOOKS)
@@ -439,8 +634,8 @@ def test_gdn_extension_factory_follows_the_mode():
 
     from eagle_harness.vllm.gdn_tree_verify import TreeVerify, create_extension
 
-    def config(method_config):
-        return SimpleNamespace(speculative_config=SimpleNamespace(method_config=method_config))
+    def config(options):
+        return SimpleNamespace(speculative_config=SimpleNamespace(speculator_options=options))
 
     assert create_extension(config(CHAIN)) is None  # a chain is verified by vLLM's own kernels
     extension = create_extension(config(STATIC))
@@ -537,7 +732,7 @@ def test_tree_schedule_is_logged_through_vllm_logging_configured_after_plugin_lo
     rounds = tmp_path / TREE_ROUNDS_FILE
     rounds.parent.mkdir()
     shutil.copyfile(str(files("eagle_harness.core").joinpath("profiles/vllm-qwen38-tp4", TREE_ROUNDS_FILE)), rounds)
-    parsed = parse_method_config(
+    parsed = parse_speculator_options(
         {"mode": "static", "node_top_k": 4, "tree_depth": 14, "max_verify_width": 16, "data_path": str(tmp_path)}
     )
     assert measured_tree_schedule(parsed) is not None

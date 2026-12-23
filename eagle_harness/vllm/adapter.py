@@ -18,44 +18,56 @@ from typing import NamedTuple, Tuple
 
 class HookUse(NamedTuple):
     need: str  # EngineAdapter method or engine-facing need
-    hook: str  # "module:attribute[.attribute]" in vLLM (" | " between alternatives), or "" when vLLM has none
+    hook: str  # "module:attribute[.attribute]" in vLLM, or "" when vLLM has none
     status: str
 
 
+_SPEC = "vllm.v1.worker.gpu.spec_decode"
+_VERIFY_EXTENSION = "vllm.model_executor.layers.mamba.verify_extension:LinearAttnVerifyExtension"
+
 HOOK_MAP: Tuple[HookUse, ...] = (
-    HookUse("algorithm registration", "vllm.v1.spec_decode.registry:register_speculative_method", "cpu"),
-    HookUse("H11 opaque algorithm config", "vllm.config.speculative:SpeculativeConfig.method_config", "cpu"),
+    HookUse("algorithm registration", f"{_SPEC}.speculator_config:register_speculative_method", "cpu"),
+    HookUse("EAGLE-3 draft setup the method builds on", f"{_SPEC}.eagle.config:Eagle3SpeculatorConfig", "cpu"),
+    HookUse("H11 opaque algorithm config", "vllm.config.speculative:SpeculativeConfig.speculator_options", "cpu"),
     HookUse(
-        "method configure / max tree budget / per-batch K",
-        "vllm.v1.spec_decode.registry:SpeculativeMethodSpec.configure",
+        "draft config (aux layer ids)",
+        f"{_SPEC}.speculator_config:DraftModelSpeculatorConfig.adapt_draft_model_config",
         "cpu",
     ),
     HookUse(
-        "H5 KV headroom (lookahead)", "vllm.v1.spec_decode.registry:SpeculativeMethodSpec.num_lookahead_tokens", "cpu"
+        "max tree budget / per-batch K",
+        f"{_SPEC}.speculator_config:DraftModelSpeculatorConfig.resolve_num_speculative_tokens",
+        "cpu",
     ),
     HookUse(
-        "draft + KV slots (draft_forward, alloc_slots)",
-        "vllm.v1.worker.gpu.spec_decode.speculator:DraftModelSpeculator.propose",
+        "per-batch K schedule", "vllm.config.speculative:SpeculativeConfig.num_speculative_tokens_per_batch_size", "cpu"
+    ),
+    HookUse("refused settings", f"{_SPEC}.speculator_config:SpeculatorConfig.apply_options", "cpu"),
+    HookUse("H5 KV headroom (lookahead)", f"{_SPEC}.speculator_config:SpeculatorConfig.num_lookahead_tokens", "cpu"),
+    HookUse("draft + KV slots (draft_forward, alloc_slots)", f"{_SPEC}.speculator:DraftModelSpeculator.propose", "gpu"),
+    HookUse(
+        "target_verify positions and tree mask (H9)", f"{_SPEC}.speculator:BaseSpeculator.prepare_verify_inputs", "gpu"
+    ),
+    HookUse(
+        "verify accept (device_accept) and the accepted-path KV / state commit",
+        f"{_SPEC}.speculator:BaseSpeculator.custom_sampler",
+        "gpu",
+    ),
+    HookUse("H10 GDN tree verify of the spec-decode rows", f"{_VERIFY_EXTENSION}.forward_spec_rows", "gpu"),
+    HookUse("H10 Mamba2 tree verify of the decode rows", f"{_VERIFY_EXTENSION}.forward_mamba2_spec_rows", "gpu"),
+    HookUse(
+        "verify extension of a GDN layer",
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn:QwenGatedDeltaNetAttention.verify_extension",
         "gpu",
     ),
     HookUse(
-        "target_verify positions and tree mask (H9)",
-        "vllm.v1.worker.gpu.spec_decode.speculator:BaseSpeculator.prepare_verify_inputs",
+        "verify extension of a Mamba2 layer",
+        "vllm.model_executor.layers.mamba.mamba_mixer2:MambaMixer2.verify_extension",
         "gpu",
     ),
     HookUse(
-        "verify accept (device_accept)",
-        "vllm.v1.worker.gpu.spec_decode.speculator:BaseSpeculator.make_rejection_sampler",
-        "gpu",
-    ),
-    HookUse(
-        "accepted-path KV compaction (compact_accept_kv)",
-        "vllm.v1.worker.gpu.spec_decode.speculator:BaseSpeculator.post_accept",
-        "gpu",
-    ),
-    HookUse(
-        "H10 GDN tree verify of the spec-decode rows",
-        "vllm.model_executor.layers.mamba.verify_extension:LinearAttnVerifyExtension.forward_spec_rows",
+        "latent-MoE draft shared expert inline (conditional CUDA graphs)",
+        "vllm.model_executor.layers.fused_moe.runner.shared_experts:SharedExperts.disable_aux_stream",
         "gpu",
     ),
     HookUse(
@@ -72,10 +84,6 @@ def missing_hooks() -> list[str]:
 
 
 def _exists(path: str) -> bool:
-    return any(_exists_one(alternative.strip()) for alternative in path.split("|"))
-
-
-def _exists_one(path: str) -> bool:
     module_name, _, attr_path = path.partition(":")
     try:
         obj = importlib.import_module(module_name)

@@ -106,7 +106,7 @@ def serving_command(args: argparse.Namespace) -> list[str]:
     config = {
         "method": "eagle_harness",
         "model": args.draft,
-        "method_config": {
+        "speculator_options": {
             "mode": "static",
             "node_top_k": 8,
             "tree_depth": 12,
