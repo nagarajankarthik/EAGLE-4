@@ -7,9 +7,9 @@ After the tree walk the accepted rows are not a prefix of the verify rows. Two t
 so that everything downstream of the verify (the next forward's KV cache, the draft's re-seeding) sees the
 chain it knows:
 
-- :class:`KvCompactor` (``post_accept``) copies the KV of the accepted rows of the target's full-attention
-  layers to the chain slots ``context + j``. A row's KV was written at ``context + row`` and is ready to
-  move because the sampler ran after the forward.
+- :class:`KvCompactor` (right after the tree rejection sampler) copies the KV of the accepted rows of the
+  target's full-attention layers to the chain slots ``context + j``. A row's KV was written at ``context + row``
+  and is ready to move because the sampler ran after the forward.
 - :func:`chainize` (before the draft's prefill) rewrites the target's inputs of the round the same way:
   the draft sees the accepted rows in path order, at chain positions, with the sampled tokens.
 """

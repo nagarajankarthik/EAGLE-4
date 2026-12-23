@@ -19,6 +19,7 @@ import torch
 
 if not torch.cuda.is_available():
     os.environ["TRITON_INTERPRET"] = "1"
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")  # so that vLLM keeps Triton (see skip_without_vllm_triton)
 
 pytest.importorskip("vllm")
 
@@ -26,14 +27,16 @@ from vllm.v1.worker.gpu.sample.bad_words import BadWordsState  # noqa: E402
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample  # noqa: E402
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState  # noqa: E402
 from vllm.v1.worker.gpu.sample.penalties import PenaltiesState  # noqa: E402
+from vllm.v1.worker.gpu.sample.sampler import Sampler  # noqa: E402
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS  # noqa: E402
 
 from eagle_harness.vllm.tree_accept import TreeRejectionSampler  # noqa: E402
 from eagle_harness.vllm.verify_layout import TreeStore, VerifyStage  # noqa: E402
-from tests.triton_probe import needs_triton  # noqa: E402
+from tests.triton_probe import skip_without_vllm_triton  # noqa: E402
 
+needs_vllm_triton = skip_without_vllm_triton()
 DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-VOCAB, TOP_K, TEMPERATURE = 4, 3, 0.8  # top-k 3 of 4 tokens: one token is never sampled
+VOCAB, TOP_K, MIN_P, TEMPERATURE = 4, 3, 0.15, 0.8  # top-k 3 of 4 tokens: one token is never sampled
 PARENTS = [-1, 0, 0, 1, 3]  # rows 1 and 2 are siblings, 1 -> 3 -> 4 a chain below them
 CHILD_RANK = [None, 0, 1, 0, 0]  # each row's token: the draft's rank-th token after its parent's context
 PROMPT_LEN, LENGTH, ROUNDS = 40, 3, 3  # every round emits at least one token
@@ -49,9 +52,12 @@ def target_logits(context: tuple) -> torch.Tensor:
     return _logits(context, 0)
 
 
-def processed(logits: torch.Tensor) -> torch.Tensor:
-    """Temperature, then top-k: what vLLM's ``apply_sampling_params`` hands the sampler."""
+def processed(logits: torch.Tensor, keep: str = "top_k") -> torch.Tensor:
+    """Temperature, then top-k or min-p: what vLLM's ``apply_sampling_params`` hands the sampler."""
     logits = logits.float() / TEMPERATURE
+    if keep == "min_p":
+        probs = logits.softmax(-1)
+        return logits.masked_fill(probs < MIN_P * probs.max(-1, keepdim=True).values, float("-inf"))
     kth = logits.topk(TOP_K, dim=-1).values[..., -1:]
     return logits.masked_fill(logits < kth, float("-inf"))
 
@@ -68,10 +74,14 @@ def draft_tree(context: tuple) -> list:
 
 
 class _Sampler:
-    """The parts of vLLM's ``Sampler`` the rejection sampler reads: temperature and top-k, one seed per request."""
+    """The parts of vLLM's ``Sampler`` the rejection sampler reads: temperature and top-k or min-p, one seed per
+    request."""
 
-    def __init__(self, seeds: torch.Tensor, temperature: float):
+    get_logprobs_dims = Sampler.get_logprobs_dims
+
+    def __init__(self, seeds: torch.Tensor, temperature: float, keep: str):
         slots = seeds.shape[0]
+        self.keep = keep
         self.compute_nans = False
         self.use_fp64_gumbel = False
         self.logprobs_mode = "raw_logprobs"
@@ -83,22 +93,27 @@ class _Sampler:
             temperature=SimpleNamespace(gpu=torch.full((slots,), temperature, device=DEV)),
             seeds=SimpleNamespace(gpu=seeds.to(DEV)),
         )
+        self.logprob_token_ids_state = SimpleNamespace(max_num_token_ids=lambda idx_mapping_np: 0)
 
     def apply_sampling_params(self, logits, *args):
-        return processed(logits)
+        return processed(logits, self.keep)
 
 
-def decode(seeds: list, temperature: float = TEMPERATURE, prompts: list | None = None) -> list:
+def decode(seeds: list, temperature: float = TEMPERATURE, prompts: list | None = None, keep: str = "top_k") -> list:
     """``ROUNDS`` tree rounds of every request (one per seed, prompt ``(seed % 2,)`` unless ``prompts`` gives each
     request's prompt token); the emitted tokens of each."""
     n = len(seeds)
     store, stage = TreeStore(n, len(PARENTS), DEV), VerifyStage(n, n * len(PARENTS), len(PARENTS), DEV)
     store.parents[:] = torch.tensor(PARENTS, dtype=torch.int32)
-    sampler = _Sampler(torch.tensor(seeds, dtype=torch.int64), temperature)
+    sampler = _Sampler(torch.tensor(seeds, dtype=torch.int64), temperature, keep)
     spec = SimpleNamespace(
-        num_speculative_tokens=len(PARENTS) - 1, enable_adaptive_verification=False, rejection_sample_method=""
+        num_speculative_tokens=len(PARENTS) - 1,
+        enable_adaptive_verification=False,
+        rejection_sample_method="standard",
+        fly_entropy_threshold=0.3,
+        fly_entropy_top_k=3,
     )
-    rejection = TreeRejectionSampler(sampler, spec, DEV, store, stage)
+    rejection = TreeRejectionSampler(sampler, spec, DEV, store, stage, on_accept=lambda batch, output: None)
     width, slots = len(PARENTS), np.arange(n)
     # the prompt's last token starts each context
     emitted = [[seed % 2] for seed in seeds] if prompts is None else [[prompt] for prompt in prompts]
@@ -131,7 +146,7 @@ def decode(seeds: list, temperature: float = TEMPERATURE, prompts: list | None =
             seq_lens=(lengths + width).to(torch.int32).to(DEV),
             seq_lens_cpu_upper_bound=(lengths + width).to(torch.int32),
         )
-        out = rejection(logits, batch)
+        out = rejection(logits, batch, None, num_drafts=None)
         sampled, count = out.sampled_token_ids.cpu().tolist(), out.num_sampled.cpu().tolist()
         for tokens, row, k in zip(emitted, sampled, count):
             tokens += row[:k]
@@ -154,10 +169,10 @@ def decode_without_speculation(seeds: list, steps: int) -> list:
     return [tokens[1:] for tokens in emitted]
 
 
-def exact_probability(prompt: int, sequence: tuple) -> float:
+def exact_probability(prompt: int, sequence: tuple, keep: str) -> float:
     context, prob = (prompt,), 1.0
     for token in sequence:
-        prob *= float(torch.softmax(processed(target_logits(context)), -1)[token])
+        prob *= float(torch.softmax(processed(target_logits(context), keep), -1)[token])
         context += (token,)
     return prob
 
@@ -176,10 +191,11 @@ def chi_square_p_value(observed: dict, expected: dict, count: int) -> float:
     return float(torch.special.gammaincc(dof, torch.tensor(stat / 2.0, dtype=torch.float64)))
 
 
-@needs_triton
-def test_emitted_sequences_follow_the_target_distribution():
+@needs_vllm_triton
+@pytest.mark.parametrize("keep", ["top_k", "min_p"])
+def test_emitted_sequences_follow_the_target_distribution(keep):
     seeds = list(range(1000, 1000 + REQUESTS))
-    texts = decode(seeds)
+    texts = decode(seeds, keep=keep)
     assert all(len(text) >= LENGTH for text in texts)
     cells = [tuple(map(int, np.unravel_index(i, (VOCAB,) * LENGTH))) for i in range(VOCAB**LENGTH)]
     for prompt in (0, 1):
@@ -187,14 +203,14 @@ def test_emitted_sequences_follow_the_target_distribution():
         observed: dict = {}
         for prefix in prefixes:
             observed[prefix] = observed.get(prefix, 0) + 1
-        expected = {cell: exact_probability(prompt, cell) for cell in cells}
+        expected = {cell: exact_probability(prompt, cell, keep) for cell in cells}
         assert abs(sum(expected.values()) - 1.0) < 1e-5
         assert chi_square_p_value(observed, expected, len(prefixes)) > 1e-4, (prompt, observed)
     accepted = sum(len(text) for text in texts) / (REQUESTS * ROUNDS)
     assert accepted > 1.2, accepted  # the drafts are accepted, not only the bonus token
 
 
-@needs_triton
+@needs_vllm_triton
 def test_a_seed_fixes_the_text_and_greedy_is_the_argmax_path():
     seeds = [7, 8, 7, 9, 8, 10, 11, 12]
     texts = decode(seeds)
@@ -210,7 +226,7 @@ def test_a_seed_fixes_the_text_and_greedy_is_the_argmax_path():
             context += (token,)
 
 
-@needs_triton
+@needs_vllm_triton
 def test_different_seeds_sample_different_text():
     """The QA matrix's seed probe (resume/qa-matrix.md item 1): at temperature 1 the tree verify returned the same text
     for seeds 1 and 2 on every prompt, because it walked the argmax. Each of 4 prompts with seeds 1 and 2 must give

@@ -11,11 +11,12 @@ Tree mode (``node_top_k > 1``) runs one round as follows (vLLM's hooks in bracke
 1. [``prepare_verify_inputs``] the tree ``propose`` stored for each request becomes the batch's
    :class:`~eagle_harness.vllm.verify_layout.VerifyStage` and the forward's positions become depths. The
    target forward runs the ``CUSTOM`` tree attention and the linear-attention (GDN / Mamba2) tree verify extension.
-2. [``make_rejection_sampler``] the tree walk (:mod:`~eagle_harness.vllm.tree_accept`) accepts a path, greedy or
-   sampled (lossless). A batch whose logits processing reads each row's prefix (penalties, bad words, a thinking
-   budget) is verified as chains instead.
-3. [``post_accept``] the target's KV and linear-attention states of the accepted rows move to the chain slots.
-4. [``propose``] the draft prefill runs over the accepted rows in path order (:func:`chainize`) and yields
+   A batch with structured outputs, or whose logits processing reads each row's prefix (penalties, bad words, a
+   thinking budget), is verified as chains instead.
+2. [``custom_sampler``] the tree walk (:mod:`~eagle_harness.vllm.tree_accept`) accepts a path, greedy or sampled
+   (lossless); right after it, the target's KV and linear-attention states of the accepted rows move to the chain
+   slots.
+3. [``propose``] the draft prefill runs over the accepted rows in path order (:func:`chainize`) and yields
    the next depth-1 candidates; :class:`~eagle_harness.vllm.tree_drafter.TreeDrafter` grows the tree and
    writes the next verify rows (``draft_tokens`` in node order, their parents in the :class:`TreeStore`).
 
@@ -133,6 +134,11 @@ class HarnessSpeculator(EagleSpeculator):
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         super().init_cudagraph_manager(cudagraph_mode)
         if self.tree_mode:
+            if self.rejection_sampler is None:  # the target's ModelState.custom_sampler took precedence over ours
+                raise ValueError(
+                    f"eagle_harness tree mode needs its own rejection sampler, but {type(self.model_state).__name__} "
+                    "supplies vLLM's samplers; use chain mode (node_top_k 1)"
+                )
             linear = [layers for _, _, layers in self._groups() if layers and not isinstance(layers[0], Attention)]
             check_tree_verifiable([layer for layers in linear for layer in layers])
             for layers in linear:  # one linear layer of each group publishes the group's state slots
@@ -169,6 +175,7 @@ class HarnessSpeculator(EagleSpeculator):
                 elif layers:
                     linear_layers += layers
                     linear_slots += [self.stage.state_slots[layers[0].prefix]] * len(layers)
+            check_contiguous_kernel_blocks(self.target_attn_groups + self.attn_groups)
             groups = self.kv_cache_config.kv_cache_groups
             draft = next(gid for gid, group in enumerate(groups) if self.draft_layer_name in group.layer_names)
             draft_layer = self.vllm_config.compilation_config.static_forward_context[self.draft_layer_name]
@@ -185,17 +192,25 @@ class HarnessSpeculator(EagleSpeculator):
         return self.batch_policy.verified_drafts(len(req_ids), num_draft_tokens)
 
     # ------------------------------------------------------------------ verify hooks
-    def prepare_verify_inputs(self, input_batch: Any, model_inputs: dict[str, Any], *, dummy_run: bool = False) -> None:
+    def prepare_verify_inputs(self, input_batch: Any, model_inputs: dict[str, Any], *, dummy_run: bool) -> None:
+        """Stage the batch's trees and move the forward's positions to depths; the tree rejection sampler puts the
+        chain positions back before vLLM's sampling reads them."""
         if not self.tree_mode:
             return
         if dummy_run:  # a capture or warm-up batch: a uniform multi-token decode shape is a verify batch
             per_req = input_batch.num_tokens // input_batch.num_reqs
             tree = 1 < per_req <= self.stage.width and input_batch.num_tokens == per_req * input_batch.num_reqs
         else:
+            self.sampled_tokens = None  # set again only if this step's drafts are verified
             drafts = input_batch.num_draft_tokens_per_req
             tree = drafts is not None and not input_batch.has_prefill and bool((drafts >= 1).all())
-            # Logits processing that reads each row's prefix needs chains (exact, fewer accepted tokens).
-            tree = tree and not self.rejection_sampler.reads_draft_prefix(input_batch.idx_mapping_np)
+            # vLLM's grammar masks are for a chain; logits processing that reads each row's prefix needs chains too
+            # (exact, fewer accepted tokens).
+            tree = (
+                tree
+                and not input_batch.has_structured_output_reqs
+                and not self.rejection_sampler.reads_draft_prefix(input_batch.idx_mapping_np)
+            )
         self.stage.stage(
             self.store,
             input_batch.idx_mapping,
@@ -208,19 +223,16 @@ class HarnessSpeculator(EagleSpeculator):
             model_positions=None if model_inputs["positions"] is input_batch.positions else model_inputs["positions"],
         )
 
-    def make_rejection_sampler(self, sampler: Any) -> TreeRejectionSampler | None:
+    def custom_sampler(self, sampler: Any) -> tuple[Any, TreeRejectionSampler] | None:
         if not self.tree_mode:
             return None
         self.rejection_sampler = TreeRejectionSampler(
-            sampler, self.speculative_config, self.device, self.store, self.stage
+            sampler, self.speculative_config, self.device, self.store, self.stage, on_accept=self._commit_accepted
         )
-        return self.rejection_sampler
+        return sampler, self.rejection_sampler
 
-    def post_accept(
-        self, input_batch: Any, sampler_output: Any, num_sampled: torch.Tensor, num_rejected: torch.Tensor
-    ) -> None:
-        if not self.tree_mode:
-            return
+    def _commit_accepted(self, input_batch: Any, sampler_output: Any) -> None:
+        """Move the target's KV and linear-attention states of the accepted rows to the chain slots."""
         self.sampled_tokens = sampler_output.sampled_token_ids
         if not self.stage.active:
             return
@@ -302,7 +314,7 @@ class HarnessSpeculator(EagleSpeculator):
             src = self.src_rows[: last_hidden_states.shape[0]]
             last_hidden_states = last_hidden_states[src]
             aux_hidden_states = [aux[src] for aux in aux_hidden_states] if aux_hidden_states else aux_hidden_states
-        draft_prefill(last_hidden_states, aux_hidden_states, 1)
+        draft_prefill(last_hidden_states, aux_hidden_states, min(count, 1))  # with 0 only the draft KV is written
         drafts = self.draft_tokens[:num_reqs]
         drafts.fill_(-1)
         if dummy_run or count == 0:
@@ -330,6 +342,7 @@ class HarnessSpeculator(EagleSpeculator):
         num_tokens_across_dp,
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
         mm_inputs=None,
+        skip_sample=False,
     ):
         """The draft prefill; in tree mode it ends in the depth-1 candidates instead of a sampled draft token."""
         if not self.tree_mode:
@@ -341,6 +354,7 @@ class HarnessSpeculator(EagleSpeculator):
                 num_tokens_across_dp,
                 cudagraph_runtime_mode,
                 mm_inputs,
+                skip_sample=skip_sample,
             )
         last = self.last_token_indices[:num_reqs]
         normed, hidden = self._run_model(
@@ -351,5 +365,20 @@ class HarnessSpeculator(EagleSpeculator):
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
         )
+        if skip_sample:
+            return
         probs, tokens = self.model.candidate_topk(normed[last], self.options.node_top_k)
         self.drafter.seed(num_reqs, probs, tokens, hidden[last])
+
+
+def check_contiguous_kernel_blocks(attn_groups: list[list[Any]]) -> None:
+    """Refuse attention groups whose kernel blocks are strided (packed pages of other layers between them): the tree
+    round's KV compaction and draft attention address a cache by flat token index."""
+    for group in (group for groups in attn_groups for group in groups):
+        if group.kernel_block_stride:
+            raise NotImplementedError(
+                f"eagle_harness tree mode cannot address KV cache group {group.kv_cache_group_id} "
+                f"({group.layer_names[0]}, {len(group.layer_names)} layers): its {group.kernel_block_size}-token "
+                f"kernel blocks are strided (kernel_block_stride {group.kernel_block_stride}), as packed "
+                "sliding-window pages on a hybrid target are; use chain mode (node_top_k 1)"
+            )

@@ -9,6 +9,7 @@ itself then switches itself off, which ``test_register_is_off_without_the_vllm_h
 
 from __future__ import annotations
 
+import ast
 import copy
 import inspect
 import json
@@ -617,7 +618,7 @@ def test_hook_map_statuses_are_known():
 
 
 # ------------------------------------------------------------------ skeleton honesty
-SPECULATOR_HOOKS = ("prepare_verify_inputs",)
+SPECULATOR_HOOKS = ("custom_sampler", "prepare_verify_inputs")
 
 
 @pytest.mark.parametrize("name", SPECULATOR_HOOKS)
@@ -627,6 +628,49 @@ def test_speculator_hooks_match_the_vllm_signatures(name):
     ours = inspect.signature(getattr(HarnessSpeculator, name)).parameters
     theirs = inspect.signature(getattr(BaseSpeculator, name)).parameters
     assert list(ours) == list(theirs)
+    # vLLM's own speculators between ours and the base must not depend on these hooks (ours does not call super)
+    between = HarnessSpeculator.__mro__[1 : HarnessSpeculator.__mro__.index(BaseSpeculator)]
+    assert not [cls.__name__ for cls in between if name in vars(cls)]
+
+
+def test_no_hook_of_an_older_vllm_is_left():
+    from eagle_harness.vllm.speculator import HarnessSpeculator
+
+    assert not {"make_rejection_sampler", "post_accept"} & set(vars(HarnessSpeculator))
+
+
+def _runner_calls(method: str) -> list[tuple[int, str]]:
+    """``(line, callee)`` of every call in ``GPUModelRunner.<method>``, in source order (the module is parsed, not
+    imported: it needs a GPU)."""
+    from importlib.util import find_spec
+
+    tree = ast.parse(Path(find_spec("vllm.v1.worker.gpu.model_runner").origin).read_text())
+    (runner,) = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "GPUModelRunner"]
+    (function,) = [node for node in runner.body if isinstance(node, ast.FunctionDef) and node.name == method]
+    return sorted((node.lineno, ast.unparse(node.func)) for node in ast.walk(function) if isinstance(node, ast.Call))
+
+
+def _first(calls: list[tuple[int, str]], callee: str) -> int:
+    lines = [line for line, name in calls if name == callee]
+    assert lines, f"vLLM's runner no longer calls {callee}"
+    return lines[0]
+
+
+def test_vllm_runner_calls_the_verify_hooks_at_their_seams():
+    """The tree verify relies on where vLLM's runner calls the speculator: the speculator's sampler only when no
+    model state supplies one; the staging after the forward's inputs exist and before it runs; one rejection sampler
+    call per step (the accepted-path commit runs inside it), before the sampled tokens are post-processed."""
+    calls = _runner_calls("_init_runtime_state")
+    assert _first(calls, "self.model_state.custom_sampler") < _first(calls, "self.speculator.custom_sampler")
+    calls = _runner_calls("execute_model")
+    assert (
+        _first(calls, "self.pp_handler.prepare_intermediate_tensors")
+        < _first(calls, "self.speculator.prepare_verify_inputs")
+        < _first(calls, "self.step_timing.forward_start")
+    )
+    assert [name for _, name in _runner_calls("sample")].count("self.rejection_sampler") == 1
+    calls = _runner_calls("sample_tokens")
+    assert _first(calls, "self.sample") < _first(calls, "self.postprocess_sampled")
 
 
 def test_gdn_extension_factory_follows_the_mode():

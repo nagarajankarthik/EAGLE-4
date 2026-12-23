@@ -71,12 +71,14 @@ def test_large_batch_walk_keeps_request_paths_separate(batch_size):
     parents = torch.tensor([PARENTS[:n] + [-1] * (W - n) for n in widths], dtype=torch.int32, device=DEV)
     cu = torch.tensor([0] + widths, dtype=torch.int32, device=DEV).cumsum(0).to(torch.int32)
     slots = torch.randperm(batch_size, generator=gen).to(device=DEV, dtype=torch.int32)
+    slot_parents = torch.empty_like(parents)
+    slot_parents[slots.long()] = parents  # the walk reads each request's tree by its state slot
     sampled, num_sampled = accept_tree(
         torch.cat([target[b, :n] for b, n in enumerate(widths)]).to(DEV),
         torch.cat([drafted[b, :n] for b, n in enumerate(widths)]).to(DEV),
         cu,
         slots,
-        parents,
+        slot_parents,
         store,
     )
     sampled, num_sampled = sampled.cpu(), num_sampled.cpu()

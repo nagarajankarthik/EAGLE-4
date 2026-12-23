@@ -12,17 +12,20 @@ the bonus token.
 
 This is lossless: the token emitted at each position is a draw from the target's distribution given the accepted
 prefix (the row there has exactly that prefix), with noise that no other emitted token shares (the path's rows
-are at distinct positions). It is also the draw vLLM's sampler makes without speculation for the same seed and
-position, so a seeded request decodes the same text up to the logits' numerics. The draft tree must be fixed
-before the noise is drawn, which holds: the harness drafts deterministic top-k trees.
+are at distinct positions). It is also the draw vLLM's Gumbel-max sampler makes without speculation for the same
+seed and position, so a seeded request decodes the same text up to the logits' numerics (not the draw of
+FlashInfer's fused sampler, which vLLM may use for steps without drafts). The draft tree must be fixed before the
+noise is drawn, which holds: the harness drafts deterministic top-k trees.
 
 The tree is the batch's :class:`~eagle_harness.vllm.verify_layout.VerifyStage` (a chain when the forward
 verified chains, so the walk is then vLLM's chain rule). The accepted rows of each request are kept in
 :class:`~eagle_harness.vllm.verify_layout.TreeStore` for the rest of the round (KV compaction, the draft's
-re-seeding and the GDN state commit read them).
+re-seeding and the GDN state commit read them); ``on_accept`` commits them before vLLM uses the step's output.
 """
 
 from __future__ import annotations
+
+from collections.abc import Callable
 
 import numpy as np
 import torch
@@ -30,12 +33,14 @@ import triton
 import triton.language as tl
 
 from vllm.config import SpeculativeConfig
+from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
+from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 from vllm.v1.worker.gpu.sample.sampler import Sampler
-from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from eagle_harness.vllm.verify_layout import TreeStore, VerifyStage
@@ -127,7 +132,11 @@ def accepted_rows_first(
 
 
 class TreeRejectionSampler(RejectionSampler):
-    """vLLM's rejection sampler with the chain rule replaced by the tree walk, for greedy and sampled requests."""
+    """vLLM's rejection sampler with the chain rule replaced by the tree walk, for greedy and sampled requests.
+
+    ``on_accept(input_batch, output)`` runs after every verify, before vLLM reads the output: the speculator moves
+    the accepted rows' target KV and linear-attention states to the chain slots there.
+    """
 
     def __init__(
         self,
@@ -136,10 +145,12 @@ class TreeRejectionSampler(RejectionSampler):
         device: torch.device,
         store: TreeStore,
         stage: VerifyStage,
+        on_accept: Callable[[InputBatch, SamplerOutput], None],
     ):
         super().__init__(sampler, spec_config, device)
         self.store = store
         self.stage = stage
+        self.on_accept = on_accept
 
     def reads_draft_prefix(self, idx_mapping_np: np.ndarray) -> bool:
         """Whether a request of the batch has logits processing that reads the tokens before each row: penalties,
@@ -166,20 +177,23 @@ class TreeRejectionSampler(RejectionSampler):
         thinking = sampler.thinking_budget_state  # its per-request flags exist only with a reasoning config
         return thinking.enabled and bool(np.any(thinking.use_thinking_budget[idx_mapping_np]))
 
-    def __call__(self, logits, input_batch, draft_logits=None, invalid_drafts=None):
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        input_batch: InputBatch,
+        draft_logits: DraftLogitsCache | None = None,
+        num_drafts: torch.Tensor | None = None,
+    ) -> SamplerOutput:
         # The forward ran on depth positions; the sampler and everything after it use chain positions.
         self.stage.restore_positions(input_batch.positions, input_batch.num_tokens)
-        if input_batch.has_structured_output_reqs:
-            # The host masks a flattened chain, not each node's ancestry. Only the root is safe;
-            # keep the whole mixed batch root-only until the host can supply tree-aware masks.
-            non_root = input_batch.expanded_local_pos > 0
-            invalid_drafts = non_root if invalid_drafts is None else invalid_drafts | non_root
-        return super().__call__(logits, input_batch, draft_logits, invalid_drafts)
+        output = super().__call__(logits, input_batch, draft_logits, num_drafts=num_drafts)
+        self.on_accept(input_batch, output)
+        return output
 
     def _verify(
         self,
         logits: torch.Tensor,
-        draft_logits: torch.Tensor | None,
+        draft_logits: DraftLogitsCache | None,
         draft_sampled: torch.Tensor,
         pos: torch.Tensor,
         cu_num_logits: torch.Tensor,
@@ -188,7 +202,6 @@ class TreeRejectionSampler(RejectionSampler):
         expanded_idx_mapping: torch.Tensor,
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
-        verify_draft_sampled: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # `pos` holds chain positions; a tree row's own position is the root's plus its depth.
         depth = self.stage.slot_depths[expanded_idx_mapping.long(), expanded_local_pos.long()]
@@ -214,12 +227,11 @@ class TreeRejectionSampler(RejectionSampler):
             is_drafting=False,
             use_fp64=self.sampler.use_fp64_gumbel,
         )
+        # Placeholder draft rows hold -1 and match no token.
         sampled, num_sampled = accept_tree(
-            target, verify_draft_sampled, cu_num_logits, idx_mapping, self.stage.slot_parents, self.store
+            target, draft_sampled, cu_num_logits, idx_mapping, self.stage.slot_parents, self.store
         )
-        if self.sampler.return_sampling_mask or (
-            self.sampler.sampling_states.max_num_logprobs(idx_mapping_np) != NO_LOGPROBS
-        ):
+        if self.sampler.return_sampling_mask or self.sampler.get_logprobs_dims(idx_mapping_np) is not None:
             # vLLM reads the logprobs and the sampling mask of sampled token k from logits row k of the request (raw
             # rows from `logits`, processed ones from what this returns); a tree's accepted rows are not a prefix.
             rows = accepted_rows_first(expanded_idx_mapping, expanded_local_pos, self.store)

@@ -33,3 +33,14 @@ def triton_runs() -> bool:
 
 
 needs_triton = pytest.mark.skipif(not triton_runs(), reason="this Triton cannot run kernels on this host")
+
+
+def skip_without_vllm_triton() -> pytest.MarkDecorator:
+    """Skip unless vLLM's own Triton kernels run here: without a GPU driver vLLM swaps Triton for a placeholder,
+    unless ``CUDA_VISIBLE_DEVICES`` was set (empty) before vLLM was imported."""
+    from vllm.triton_utils import HAS_TRITON
+
+    return pytest.mark.skipif(
+        not (HAS_TRITON and triton_runs()),
+        reason="vLLM's Triton kernels cannot run on this host (on CPU: CUDA_VISIBLE_DEVICES= before importing vLLM)",
+    )

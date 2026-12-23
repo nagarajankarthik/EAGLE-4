@@ -21,8 +21,8 @@ A tree keeps that layout and runs the shared tree kernels on it:
   (:func:`eagle_harness.kernels.gdn_tree_recurrence.gdn_tree_recurrent_update`, and its Gluon twin where it applies),
   Mamba2 the tree selective state update (:func:`eagle_harness.kernels.mamba2_tree.mamba2_tree_state_update`).
 
-The accepted rows are not a prefix of the verify rows, so :class:`LinearStateCommit` (run from
-``post_accept``) moves them into chain order: the window columns of the accepted path next to each other,
+The accepted rows are not a prefix of the verify rows, so :class:`LinearStateCommit` (run right after the tree
+rejection sampler) moves them into chain order: the window columns of the accepted path next to each other,
 and the last accepted row's recurrent state into row ``accepted - 1``, where vLLM's next step resumes from.
 """
 

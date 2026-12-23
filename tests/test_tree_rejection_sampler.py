@@ -3,8 +3,9 @@
 
 """The tree rejection sampler's output contract: vLLM reads the logprobs and the sampling mask of sampled token k of
 a request from logits row k of that request, so those rows must be the accepted path's rows, not the first rows of
-the tree (CPU through the Triton interpreter, or a GPU)."""
+the tree; and the accepted-path commit runs once per verify (CPU through the Triton interpreter, or a GPU)."""
 
+import inspect
 import os
 from types import SimpleNamespace
 
@@ -14,24 +15,40 @@ import torch
 
 if not torch.cuda.is_available():
     os.environ["TRITON_INTERPRET"] = "1"
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")  # so that vLLM keeps Triton (see skip_without_vllm_triton)
 
 pytest.importorskip("vllm")
 
+from vllm.v1.worker.gpu.sample.sampler import Sampler  # noqa: E402
+from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS  # noqa: E402
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler  # noqa: E402
+
 from eagle_harness.vllm.tree_accept import TreeRejectionSampler  # noqa: E402
 from eagle_harness.vllm.verify_layout import TreeStore, VerifyStage  # noqa: E402
-from tests.triton_probe import needs_triton  # noqa: E402
+from tests.triton_probe import skip_without_vllm_triton  # noqa: E402
 
+needs_vllm_triton = skip_without_vllm_triton()
 DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 W, VOCAB, SLOTS, TOP_K, NUM_LOGPROBS = 8, 64, 4, 3, 3
 # Two requests (state slots 3 and 1). The first verifies 8 rows and accepts rows 0, 2, 5, 7; the second verifies
 # 5 rows and accepts rows 0, 1, 4. Neither path is a prefix of the rows.
 TREES = [([-1, 0, 0, 1, 1, 2, 3, 5], [0, 2, 5, 7], 3), ([-1, 0, 0, 1, 1], [0, 1, 4], 1)]
+SPEC = SimpleNamespace(
+    num_speculative_tokens=W - 1,
+    enable_adaptive_verification=False,
+    rejection_sample_method="standard",
+    fly_entropy_threshold=0.3,
+    fly_entropy_top_k=3,
+)
 
 
 class _Sampler:
-    """The parts of vLLM's ``Sampler`` the rejection sampler reads; ``top_k`` > 0 keeps only the top-k logits."""
+    """The parts of vLLM's ``Sampler`` the rejection sampler reads; ``top_k`` > 0 keeps only the top-k logits, and
+    every request asks for ``num_logprobs`` logprobs and those of ``token_ids``."""
 
-    def __init__(self, logprobs_mode: str, top_k: int):
+    get_logprobs_dims = Sampler.get_logprobs_dims
+
+    def __init__(self, logprobs_mode: str, top_k: int, num_logprobs: int = NUM_LOGPROBS, token_ids: tuple = ()):
         self.compute_nans = False
         self.use_fp64_gumbel = False
         self.logprobs_mode = logprobs_mode
@@ -40,10 +57,17 @@ class _Sampler:
         prefill_len = torch.zeros(SLOTS, dtype=torch.int32, device=DEV)
         self.req_states = SimpleNamespace(prefill_len=SimpleNamespace(gpu=prefill_len))
         self.sampling_states = SimpleNamespace(
-            max_num_logprobs=lambda idx_mapping_np: NUM_LOGPROBS,
+            max_num_logprobs=lambda idx_mapping_np: num_logprobs,
             top_k=SimpleNamespace(np=np.full(SLOTS, top_k)),
             temperature=SimpleNamespace(gpu=torch.zeros(SLOTS, device=DEV)),  # greedy
             seeds=SimpleNamespace(gpu=torch.zeros(SLOTS, dtype=torch.int64, device=DEV)),
+        )
+        ids = torch.zeros(SLOTS, max(len(token_ids), 1), dtype=torch.int32)
+        ids[:, : len(token_ids)] = torch.tensor(token_ids, dtype=torch.int32)
+        self.logprob_token_ids_state = SimpleNamespace(  # vLLM's LogprobTokenIdsState needs pinned memory
+            max_num_token_ids=lambda idx_mapping_np: len(token_ids),
+            num_token_ids=SimpleNamespace(gpu=torch.full((SLOTS,), len(token_ids), dtype=torch.int32, device=DEV)),
+            token_ids=SimpleNamespace(gpu=ids.to(DEV)),
         )
 
     def apply_sampling_params(self, logits, *args):
@@ -71,7 +95,7 @@ def _batch():
     return logits, drafted, sizes
 
 
-def _run(logprobs_mode: str, top_k: int, *, structured: bool = False):
+def _run(sampler: _Sampler):
     logits, drafted, sizes = _batch()
     num_reqs, num_logits = len(TREES), sum(sizes)
     store, stage = TreeStore(SLOTS, W, DEV), VerifyStage(SLOTS, num_logits, W, DEV)
@@ -92,26 +116,39 @@ def _run(logprobs_mode: str, top_k: int, *, structured: bool = False):
         cu_num_logits=torch.from_numpy(cu).to(DEV),
         cu_num_logits_np=cu,
         num_reqs=num_reqs,
-        has_structured_output_reqs=structured,
         seq_lens=torch.tensor([40 + size for size in sizes], dtype=torch.int32, device=DEV),
         seq_lens_cpu_upper_bound=torch.tensor([40 + size for size in sizes], dtype=torch.int32),
     )
-    spec = SimpleNamespace(num_speculative_tokens=W - 1, enable_adaptive_verification=False, rejection_sample_method="")
-    sampler = _Sampler(logprobs_mode, top_k)
-    out = TreeRejectionSampler(sampler, spec, DEV, store, stage)(logits.clone().to(DEV), batch)
-    reference = sampler.apply_sampling_params(logits) if logprobs_mode.startswith("processed") else logits
+    accepted = []
+    rejection = TreeRejectionSampler(sampler, SPEC, DEV, store, stage, on_accept=lambda *args: accepted.append(args))
+    out = rejection(logits.clone().to(DEV), batch, None, num_drafts=None)  # as vLLM's runner calls it
+    ((accepted_batch, accepted_out),) = accepted  # once per verify, with what vLLM gets back
+    assert accepted_batch is batch and accepted_out is out
+    reference = sampler.apply_sampling_params(logits) if sampler.logprobs_mode.startswith("processed") else logits
     return out, reference, cu
 
 
-@needs_triton
-@pytest.mark.parametrize(("logprobs_mode", "top_k"), [("raw_logprobs", 0), ("processed_logprobs", TOP_K)])
-def test_logprobs_and_sampling_mask_come_from_the_accepted_path_rows(logprobs_mode, top_k):
-    out, reference, cu = _run(logprobs_mode, top_k)
-    lp = out.logprobs_tensors
+def _check_tokens(out, reference, cu) -> None:
     for b, (_, path, _) in enumerate(TREES):
         assert int(out.num_sampled[b]) == len(path)
         tokens = out.sampled_token_ids[b, : len(path)].cpu()
         assert tokens.tolist() == [int(reference[cu[b] + row].argmax()) for row in path]
+
+
+def test_the_vllm_sampler_seams_keep_their_signatures():
+    for name in ("__call__", "_verify"):
+        ours = inspect.signature(getattr(TreeRejectionSampler, name)).parameters
+        assert list(ours) == list(inspect.signature(getattr(RejectionSampler, name)).parameters), name
+
+
+@needs_vllm_triton
+@pytest.mark.parametrize(("logprobs_mode", "top_k"), [("raw_logprobs", 0), ("processed_logprobs", TOP_K)])
+def test_logprobs_and_sampling_mask_come_from_the_accepted_path_rows(logprobs_mode, top_k):
+    out, reference, cu = _run(_Sampler(logprobs_mode, top_k))
+    _check_tokens(out, reference, cu)
+    lp = out.logprobs_tensors
+    for b, (_, path, _) in enumerate(TREES):
+        tokens = out.sampled_token_ids[b, : len(path)].cpu()
         rows = slice(cu[b], cu[b] + len(path))
         top = reference[cu[b] + torch.tensor(path)].topk(NUM_LOGPROBS, dim=-1)
         log_probs = reference[cu[b] + torch.tensor(path)].log_softmax(-1)
@@ -126,17 +163,22 @@ def test_logprobs_and_sampling_mask_come_from_the_accepted_path_rows(logprobs_mo
                 assert mask.token_ids[b * W + k, :top_k].cpu().tolist() == kept.tolist()
 
 
-@needs_triton
-@pytest.mark.parametrize(("logprobs_mode", "top_k"), [("raw_logprobs", 0), ("processed_logprobs", TOP_K)])
-def test_structured_output_never_accepts_a_row_with_a_chain_grammar_mask(logprobs_mode, top_k):
-    # vLLM supplies masks for a chain, not each tree node's ancestry. Only the root mask is valid;
-    # all other logits stand for arbitrary, potentially permissive masks after an invalid draft.
-    out, reference, cu = _run(logprobs_mode, top_k, structured=True)
-    assert out.num_sampled.cpu().tolist() == [1, 1]
-    for b in range(len(TREES)):
-        token = int(reference[cu[b]].argmax())
-        assert int(out.sampled_token_ids[b, 0]) == token
-        assert int(out.logprobs_tensors.logprob_token_ids[cu[b], 0]) == token
-        torch.testing.assert_close(
-            out.logprobs_tensors.logprobs[cu[b], 0].cpu(), reference[cu[b]].log_softmax(-1)[token]
-        )
+@needs_vllm_triton
+def test_requested_token_logprobs_come_from_the_accepted_path_rows():
+    """A request asking only for the logprobs of given token ids (``logprob_token_ids``) reads them by row too."""
+    token_ids = (5, 9)
+    out, reference, cu = _run(_Sampler("raw_logprobs", 0, num_logprobs=NO_LOGPROBS, token_ids=token_ids))
+    _check_tokens(out, reference, cu)
+    lp = out.logprobs_tensors
+    for b, (_, path, _) in enumerate(TREES):
+        rows = slice(cu[b], cu[b] + len(path))
+        log_probs = reference[cu[b] + torch.tensor(path)].log_softmax(-1)
+        assert lp.logprob_token_ids[rows, 1:].cpu().tolist() == [list(token_ids)] * len(path)
+        torch.testing.assert_close(lp.logprobs[rows, 1:].cpu(), log_probs[:, list(token_ids)])
+
+
+@needs_vllm_triton
+def test_without_logprobs_or_mask_the_logits_keep_their_rows():
+    out, reference, cu = _run(_Sampler("raw_logprobs", 0, num_logprobs=NO_LOGPROBS))
+    _check_tokens(out, reference, cu)
+    assert out.logprobs_tensors is None and out.sampling_mask_tensors is None
