@@ -18,4 +18,5 @@ RUN . /opt/eagle-release.env \
       --extra-index-url "$EAGLE_TORCH_CUDA_INDEX" "vllm==$EAGLE_VLLM_VERSION" \
     && python3 -m pip install --no-cache-dir --no-deps --force-reinstall /src \
     && python3 -m pip check \
+    && eagle-harness-check \
     && eagle-harness calibrate --help
