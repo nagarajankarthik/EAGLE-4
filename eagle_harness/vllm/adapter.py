@@ -1,13 +1,13 @@
 # Copyright 2026 Eagle AI Corp.
 # SPDX-License-Identifier: LicenseRef-Eagle-4-Source-Available
 
-"""Which vLLM hook carries which :class:`EngineAdapter` need (``eagle_core_map.md`` section 3).
+"""Which vLLM hook carries which :class:`EngineAdapter` need.
 
 :func:`missing_hooks` lists the named hooks the running vLLM lacks: the plugin refuses to register on such a vLLM
 (``plugin.register``) and the CPU tests fail on it, so a vLLM refactor that drops a hook fails at load time and in
 tests instead of in a GPU run. ``status`` is where the harness side
 stands: ``cpu`` (implemented, CPU-tested), ``gpu`` (implemented, tested in GPU
-jobs only), ``none`` (vLLM offers no hook; see VLLM_HOOKS.md open questions).
+jobs only), ``none`` (vLLM offers no hook).
 """
 
 from __future__ import annotations

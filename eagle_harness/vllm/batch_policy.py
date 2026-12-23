@@ -3,9 +3,9 @@
 
 """Per-batch serving decisions the speculator answers through vLLM's optional speculator hooks.
 
-vLLM review PR 3 lets a speculator decide per scheduled batch (:func:`host_speculator_hooks` finds the hook)
-``verify_budget(req_ids, num_draft_tokens)``: how many scheduled drafts each request verifies. The scheduler sizes a
-request's drafts from the batch size of the step that drafted them; this verifies at most the width the schedule
+The optional speculator hook ``verify_budget(req_ids, num_draft_tokens)`` (:func:`host_speculator_hooks` finds it;
+vLLM 0.36.0rc1 has none) decides per scheduled batch how many scheduled drafts each request verifies. The scheduler
+sizes a request's drafts from the batch size of the step that drafted them; this verifies at most the width the schedule
 gives the batch being verified, so the measured high-load width (``served_tree_schedule``, the chain widths) applies
 from the first step at that batch size instead of one step later. A tree's verify rows put each parent before its
 children, so a prefix of them is a tree.
