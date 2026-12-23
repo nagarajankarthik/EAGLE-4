@@ -954,8 +954,9 @@ def test_attn_norm_modules_are_registered_on_the_draft_layer():
     assert layer.eh_proj is proj and dict(layer.named_children())["eh_proj"] is proj
 
 
-@pytest.mark.parametrize("host_supports_stream_control", [True, False])
-def test_nemotron_draft_uses_public_shared_expert_stream_control(monkeypatch, host_supports_stream_control):
+def test_nemotron_draft_runs_its_shared_expert_inline(monkeypatch):
+    """The draft's latent MoE replays inside the depth-stop conditional graphs, which cannot join the shared expert's
+    auxiliary stream."""
     from types import SimpleNamespace
 
     import torch
@@ -963,9 +964,7 @@ def test_nemotron_draft_uses_public_shared_expert_stream_control(monkeypatch, ho
     from eagle_harness.vllm import models
 
     calls = []
-    shared = SimpleNamespace()
-    if host_supports_stream_control:
-        shared.disable_aux_stream = lambda: calls.append("disabled")
+    shared = SimpleNamespace(disable_aux_stream=lambda: calls.append("disabled"))
     mlp = torch.nn.Module()
     mlp.experts = SimpleNamespace(shared_experts=shared)
     monkeypatch.setattr(models, "_latent_moe", lambda *args: mlp)
@@ -976,9 +975,5 @@ def test_nemotron_draft_uses_public_shared_expert_stream_control(monkeypatch, ho
     layer = torch.nn.Module()
     layer.self_attn = SimpleNamespace(attn=SimpleNamespace(layer_name="model.layers.0.self_attn.attn"))
     model.model.layers = torch.nn.ModuleList([layer])
-    if host_supports_stream_control:
-        model._build_structures(None)
-        assert calls == ["disabled"]
-    else:
-        with pytest.raises(NotImplementedError, match="SharedExperts.disable_aux_stream"):
-            model._build_structures(None)
+    model._build_structures(None)
+    assert calls == ["disabled"] and layer.mlp is mlp

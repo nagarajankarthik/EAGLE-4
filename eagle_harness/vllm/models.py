@@ -193,12 +193,8 @@ class LlamaForCausalLMEagle4(DraftRowsMixin, Eagle3LlamaForCausalLM):
         if self.latent_moe:
             layer.mlp = _latent_moe(config, vllm_config, f"{layer_prefix}.mlp")
             # Auxiliary-stream event joins cannot cross conditional graph captures.
-            shared = layer.mlp.experts.shared_experts
-            if shared is not None:
-                disable = getattr(shared, "disable_aux_stream", None)
-                if disable is None:
-                    raise NotImplementedError("Nemotron drafts require vLLM SharedExperts.disable_aux_stream")
-                disable()
+            if (shared := layer.mlp.experts.shared_experts) is not None:
+                shared.disable_aux_stream()
 
     def load_weights(self, weights: Any) -> Any:
         """vLLM's EAGLE-3 loading, except the latent MoE's tensors (expert-per-index ``up_proj`` / ``down_proj``, the
