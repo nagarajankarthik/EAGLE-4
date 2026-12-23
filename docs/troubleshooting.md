@@ -45,7 +45,8 @@ no supported host installed (one of: sglang, vllm, tokenspeed)
 |---|---|---|
 | `The virtual environment was not created successfully because ensurepip is not available` | Ubuntu ships `venv` without `ensurepip` | `apt install python3.12-venv`, then create the environment again |
 | pip builds `cuda-tile` from source or cannot find `cuda-tile==1.6.0rc5` | the SGLang command ran without `--extra-index-url https://pypi.nvidia.com` | use the full command from [Install](install.md#sglang-cuda) |
-| pip installs a stock `sglang`, `vllm` or `tokenspeed` | the engine pin or the EAGLE-4 index is missing, and stock packages have no EAGLE-4 hooks | pin the exact `+eagle.N` version with the EAGLE-4 index, as in [Install](install.md) |
+| pip installs a stock `sglang` or `tokenspeed` | the engine pin or the EAGLE-4 index is missing, and stock packages have no EAGLE-4 hooks | pin the exact `+eagle.N` version with the EAGLE-4 index, as in [Install](install.md) |
+| `eagle-harness-check` reports `vllm <version>: FAILED` | a vLLM without the eagle-harness verify hooks: a stock vLLM, or the eagle 0.1.0 engine (`0.32.0rc1.dev283+eagle.N`), which this eagle-harness no longer supports | install vLLM 0.36.0rc1 with the hooks ([Install](install.md#vllm-cuda)) |
 | JIT compilation fails with `rsqrt`/`rsqrtf` exception-specification errors | CUDA 13.0 `nvcc` with the C headers of Ubuntu 26.04 / glibc 2.43 | `export CUDA_HOME=/usr/local/cuda-13.2` (a CUDA toolkit compatible with the host headers), or use a release image. The wheel index stays `cu130`. |
 | `eagle_harness.__file__` points into a checkout of this repository | `python -m` puts the current directory first on the import path, so a server started inside the checkout runs the source tree | start servers from another directory, or with the `sglang serve` and `vllm serve` commands, which do not import from the current directory |
 
@@ -54,7 +55,7 @@ no supported host installed (one of: sglang, vllm, tokenspeed)
 | message | cause | fix |
 |---|---|---|
 | `Unknown speculative algorithm name: EAGLE_HARNESS` (sglang), vLLM rejects the method `eagle_harness`, or TokenSpeed does not know the algorithm `EAGLE_HARNESS` | the plugin did not register | run `eagle-harness-check` and read the error the engine logged at startup |
-| `Cost tables under ... were measured on another setup (stored vs this server): {...}` | `data_path` tables keyed for another GPU, TP size, model pair, engine build or dtype | calibrate for this setup, or drop `data_path` to measure the costs on the served rounds |
+| `Cost tables under ... were measured on another setup (stored vs this server): {...}` | `data_path` tables keyed for another GPU, TP size, model pair, engine build or dtype; on vLLM also tables from the eagle 0.1.0 engine | calibrate for this setup, or drop `data_path` to measure the costs on the served rounds |
 | `TokenSpeed serve mode (the default) needs data_path or a complete explicit chain schedule ...` | serve mode, set explicitly or by default, with no cost tables and no complete chain schedule (TokenSpeed) | set `data_path` to matching TokenSpeed costs ([TokenSpeed guide](quickstart-tokenspeed.md#calibrate-costs)) |
 | `config: unknown keys ['intensty']; valid keys are [...]` | a misspelt key | use a key from the list ([Configuration](configuration.md)) |
 | `mode: 'fast' is not one of static, serve, eval, calibrate.` | a bad value | use one of the listed values |
@@ -63,7 +64,10 @@ no supported host installed (one of: sglang, vllm, tokenspeed)
 | `eagle-harness kernels are off: ... is older than NVIDIA sm_80 (A100).` | the GPU is outside the kernel tiers | use a supported GPU ([Kernels](kernels.md)) |
 | `page_size > 1 needs --speculative-draft-attention-backend flashinfer, fa3 or fa4 for EAGLE_HARNESS.` | the draft backend cannot serve paged KV | set one of those backends |
 | `Unexpected FlashInfer page size 128 without trtllm-gen GQA` (vLLM) | the draft runs on FlashInfer, which serves a multi-head draft only on pages up to 64 tokens; a hybrid target needs 128 or more | set `"attention_backend": "FLASH_ATTN"` in `--speculative-config` (the draft's backend only) |
-| `num_speculative_tokens=... disagrees with method_config.max_verify_width=...` (vLLM) | both were set and do not differ by one | set only `max_verify_width` |
+| `num_speculative_tokens=... disagrees with speculator_options.max_verify_width=...` (vLLM) | both were set and do not differ by one | set only `max_verify_width` |
+| `eagle_harness does not support ...` (vLLM) | a setting the method refuses ([list](compatibility.md#settings-vllm-refuses)) | change or drop the named setting, or use chain mode (`node_top_k` 1) where the message says `in tree mode` |
+| `eagle_harness tree mode cannot verify the target's ... layers` or `cannot address KV cache group ...` (vLLM) | a target layer or KV cache layout the tree verify does not cover | follow the hint in the message (`--attention-backend CUSTOM`), or use chain mode (`node_top_k` 1) |
+| `the chain schedule selects native target decode (width 0) ...` (vLLM) | the cost tables price no speculation as fastest at some batch size; vLLM has no native decode in the method | serve without `--speculative-config`, or calibrate root-only width 1 |
 | `the draft tree has fewer nodes than the verify width needs; raise tree_depth or node_top_k` (vLLM) | the tree cannot fill the verify width | raise `tree_depth` or `node_top_k`, or lower `max_verify_width` |
 | `EAGLE_HARNESS on TokenSpeed supports static, serve and calibrate modes` (TokenSpeed) | an unsupported evaluation mode | use `serve` for generation, or the [TokenSpeed calibration driver](quickstart-tokenspeed.md#calibrate-costs) to measure costs |
 | `TokenSpeed calibrate mode needs data_path` | calibration has no output directory | run `python -m eagle_harness.tokenspeed.measure_run --help` and choose a fresh `--run-dir` |

@@ -8,8 +8,8 @@ last_verified: 2026-10-21
 
 To install EAGLE-4, create a Python 3.12 environment and run the one `pip install` command for your engine.
 Each command installs `eagle-harness` from PyPI and the patched engine from the EAGLE-4 wheel index, because the
-stock engine packages do not have the hooks EAGLE-4 needs. Use one environment per engine. If you prefer
-containers, use a [published image](#docker-images) instead.
+stock engine packages do not have the hooks EAGLE-4 needs. vLLM is the exception: it is built from source. Use one
+environment per engine. If you prefer containers, use a [published image](#docker-images) instead.
 
 ## Requirements
 
@@ -34,12 +34,22 @@ Then follow the [SGLang guide](quickstart-sglang.md).
 
 ## vLLM CUDA
 
+EAGLE-4 runs on vLLM 0.36.0rc1 with the eagle-harness verify hooks
+([compatibility](compatibility.md#vllm-0360rc1)). No published wheel has them yet, so install vLLM from a checkout of
+such a build with vLLM's precompiled kernels, then `eagle-harness` from this repository. `vllm` and `EAGLE-4` below
+are the two checkouts:
+
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
-pip install "eagle-harness[vllm]" "vllm==0.32.0rc1.dev283+eagle.5" \
-  --extra-index-url https://eagle-hq.github.io/EAGLE-4/whl/cu130/ \
-  --extra-index-url https://download.pytorch.org/whl/cu130
+VLLM_USE_PRECOMPILED=1 pip install -e ./vllm --extra-index-url https://download.pytorch.org/whl/cu130
+pip install -e "./EAGLE-4[vllm]"
+eagle-harness-check
 ```
+
+The `+eagle.N` vLLM wheels on the EAGLE-4 index and the `eagle-4-vllm` image carry the eagle 0.1.0 engine, which
+this `eagle-harness` no longer supports; use eagle-harness 0.1.5 or earlier with them. Cost tables are keyed on the
+vLLM release, so calibrate again after you update vLLM
+([calibration](calibration.md#calibrate-again-after-a-vllm-update)).
 
 Then follow the [vLLM guide](quickstart-vllm.md).
 
@@ -62,7 +72,7 @@ cost tables and serves in serve mode. Static mode does not start with the releas
 
 | Index or pin | Why |
 | --- | --- |
-| `https://eagle-hq.github.io/EAGLE-4/whl/cu130/` | The patched SGLang, vLLM and TokenSpeed wheels. They carry a `+eagle.N` local version, so pip picks them only when the command pins that exact version. |
+| `https://eagle-hq.github.io/EAGLE-4/whl/cu130/` | The patched SGLang, vLLM (eagle 0.1.0 engine) and TokenSpeed wheels. They carry a `+eagle.N` local version, so pip picks them only when the command pins that exact version. |
 | `https://download.pytorch.org/whl/cu130` | PyTorch built for CUDA 13.0, which the engine wheels need. |
 | `https://pypi.nvidia.com` | The `cuda-tile==1.6.0rc5` wheel that the SGLang engine pins. Without it pip builds that package from source. |
 | `tokenspeed-scheduler`, `tokenspeed-kernel`, `tokenspeed-engine` | TokenSpeed's native packages and control plane, built from the same source as the engine. Install the matching versions together. |
@@ -87,7 +97,8 @@ command for each one.
 | TokenSpeed CUDA | `ghcr.io/eagle-hq/eagle-4-tokenspeed:0.1.3` |
 | SGLang ROCm | not published, [build it](#build-the-rocm-image) |
 
-To run a newer `eagle-harness` in an image, run `pip install -U eagle-harness` inside the container.
+To run a newer `eagle-harness` in an image, run `pip install -U eagle-harness` inside the container. The vLLM
+image has the eagle 0.1.0 engine, which this `eagle-harness` no longer supports.
 
 ## Check the installation
 

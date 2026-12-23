@@ -1,7 +1,7 @@
 # Migrating existing EAGLE-4 configurations
 
 Eagle-harness reads JSON configuration, not these environment variables. Use the field in the table inside
-`--speculative-algorithm-config` (sglang) or `method_config` (vLLM). See [Configuration](configuration.md) for supported
+`--speculative-algorithm-config` (sglang) or `speculator_options` (vLLM). See [Configuration](configuration.md) for supported
 engine paths and defaults. A mapped field does not imply both engines implement it.
 
 Dotted paths describe nested JSON objects, not literal keys. For example, `cost_model.chain_tiny` becomes
@@ -28,6 +28,18 @@ still sets one stops at load with `<option>: removed in eagle-harness 0.1.1`. De
 - `ragged` (`enabled`, `force_uniform`)
 - `cost_model.ragged_draft_relax`, `cost_model.ragged_verify_threshold`
 - `draft_model.moe_gate_acc` (SwiGLU-MoE drafts)
+
+## From the eagle 0.1.0 vLLM engine to vLLM 0.36.0rc1
+
+eagle-harness now runs on vLLM 0.36.0rc1 with the eagle-harness verify hooks
+([install](install.md#vllm-cuda)), not on the eagle 0.1.0 engine (`vllm==0.32.0rc1.dev283+eagle.N`).
+
+| eagle 0.1.0 engine | vLLM 0.36.0rc1 |
+|---|---|
+| `"method_config": {...}` in `--speculative-config` | `"speculator_options": {...}`, same keys |
+| `VLLM_USE_V2_MODEL_RUNNER=1` | not needed: Model Runner V2 is vLLM's only runner |
+| a chain schedule that selects native decode (width 0) | refused at startup; serve that load without speculation |
+| cost tables keyed `vllm 0.32.0rc1.dev283+eagle.N` | refused; [calibrate again](calibration.md#calibrate-again-after-a-vllm-update) |
 
 ## Environment variables
 

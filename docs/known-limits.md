@@ -53,6 +53,9 @@ to 512 concurrent requests. These limits apply around it:
   fall on the same prompts. With `--enable-deterministic-inference` on both servers, restarts and three EAGLE-4
   starts match token for token at 512 (512 of 512 prompts). In that mode EAGLE-4 decodes without speculation at 64
   and 512, so it gives no speedup there, and the mode lowers throughput. Every twenty-prompt check passes.
+- The vLLM measurements on this page and in the support matrix were taken on the eagle 0.1.0 vLLM engine. They
+  have not been repeated on vLLM 0.36.0rc1, which eagle-harness now requires
+  ([compatibility](compatibility.md#vllm-0360rc1)).
 - vLLM and TokenSpeed do not switch to plain decoding at high load yet. Above concurrency 64 they can be slower
   with speculation than without it, so serve those loads without speculation for now. The switch is planned for
   both engines.
@@ -78,8 +81,8 @@ to 512 concurrent requests. These limits apply around it:
 - The shipped vLLM TP4 rounds schedule improves the measured concurrency-64 and concurrency-128 cases at a
   running cap of 64, at temperature 0 and 1; see the
   [support matrix](support-matrix.md#010-high-load). The schedule has no TP1/TP8 profile.
-  Running caps of 128 and above are being qualified. Native-OFF is off by default while its TP1 throughput is
-  optimized to match native decoding.
+  Running caps of 128 and above are being qualified. vLLM 0.36.0rc1 has no native-OFF: a schedule that selects it
+  refuses startup.
 - vLLM TP4 at concurrency 64: in a 64-prompt greedy comparison against no-spec, one prompt can take another token
   at one position, up to 5.4 bf16 ULP from the fp32 choice, beyond the 2-ULP rule. It appeared in 3 of 6 EAGLE-4
   starts with 0.1.1 and in 2 of 6 with 0.1.0, and 0.1.2 shows it too (the vLLM engine is the same); the other
@@ -100,11 +103,12 @@ to 512 concurrent requests. These limits apply around it:
   Sampling smoke tests check the path, not distribution equivalence on every workload. On TP4 at concurrency 1,
   8 and 64, the vLLM tree's sampled tokens match the engine without speculation at temperature 1 and 0.7, with
   top-k 8 and top-p 0.7, with a repetition penalty of 1.5, and with frequency and presence penalties of 0.5 (two
-  tree starts against three starts without speculation, chi-square tests at a 1 % family-wise level). vLLM
-  refuses `min_p` and `logit_bias` with speculative decoding.
+  tree starts against three starts without speculation, chi-square tests at a 1 % family-wise level). The eagle
+  0.1.0 engine refused `min_p` and `logit_bias` with speculative decoding; vLLM 0.36.0rc1 accepts them, and the tree
+  sampler applies both per row, but they are not measured yet.
 - Structured output and tool calls require the model's engine parser. Raw tool syntax in text is not a structured
-  response. In a vLLM tree batch with a grammar constraint, every request in the batch advances one token per
-  verify round. Check finish reasons and validate the completed output.
+  response. A vLLM tree batch with a grammar constraint is verified as chains, so every request in the batch
+  accepts fewer tokens per round. Check finish reasons and validate the completed output.
   See [compatibility](compatibility.md#structured-output-on-vllm).
 
 ## TokenSpeed

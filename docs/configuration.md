@@ -1,7 +1,7 @@
 # Configuration reference
 
 The method takes one JSON object. On sglang it goes in `--speculative-algorithm-config`, inline or as a path to a
-JSON file, and leaving the flag out means `{}`. On vLLM it goes in the `method_config` of `--speculative-config`.
+JSON file, and leaving the flag out means `{}`. On vLLM it goes in the `speculator_options` of `--speculative-config`.
 On TokenSpeed it goes in `--speculative-algorithm-config` (inline JSON). The adapters share the core configuration parser and add
 engine-specific keys and restrictions described below. Unknown keys are
 rejected with the list of valid keys, so a typo cannot fall back to a default silently.
@@ -75,7 +75,7 @@ sglang reads the largest tree shape from its own server arguments, and all three
 
 In the cost-model modes each round's depth and width are chosen within that shape.
 
-vLLM takes these extra keys in `method_config`:
+vLLM takes these extra keys in `speculator_options`:
 
 | key | type | default | meaning |
 |---|---|---|---|

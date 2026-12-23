@@ -141,7 +141,8 @@ measured choices for the supplied workload, not a universal no-loss guarantee.
 
 ## Match the serving settings
 
-Use `--engine-args` for settings that affect kernel time, such as vLLM's linear backend:
+Use `--engine-args` for settings that affect kernel time, such as vLLM's linear backend on Blackwell GPUs
+(`flashinfer_cutedsl` needs SM100 and is not available on H200):
 
 ```bash
 eagle-harness calibrate --engine vllm --model "$MODEL" --draft "$DRAFT" --tp "$TP" \
@@ -202,10 +203,19 @@ unsupported structure or memory settings, then retry with a fresh output directo
 A stalled request is subject to the engine driver's request timeout. Ctrl-C stops the CLI-owned server.
 Do not reuse costs across GPUs, TP sizes, model revisions, precision, attention backends or engine builds:
 the server checks the tables' `key.json` (GPU, TP size, model pair, engine version, dtype) and refuses a
-mismatch; the attention backend is not part of the key. Tables are also validated at load: a curve that is not
+mismatch; the attention backend is not part of the key, and on vLLM neither is the build
+([below](#calibrate-again-after-a-vllm-update)). Tables are also validated at load: a curve that is not
 finite and positive with an increasing query index is refused with its directory, and the cost-model modes
 refuse a target / draft cost ratio outside 5..100 or a verify cost at 8 tokens below 0.85x the cost at 1 token
 (0.7x for MoE targets).
+
+## Calibrate again after a vLLM update
+
+On vLLM the engine in `key.json` is the release, `vllm 0.36.0rc1`, without the development count or the local
+`+g<sha>` part of the installed version. A rebuild or reinstall of the same release keeps loading its tables, so the
+key does not notice when an upstream merge changes vLLM's kernels: calibrate again after every vLLM update, and
+after changing the linear backend. Tables calibrated on the eagle 0.1.0 vLLM engine
+(`vllm 0.32.0rc1.dev283+eagle.N`) are refused on vLLM 0.36.0rc1; calibrate them again.
 
 ## Chain widths
 
@@ -215,17 +225,9 @@ request, where `a_d` is the share of rounds that accept the first `d` drafted to
 the target's verify forward of `w` tokens per request and `w - 1` draft steps at batch size `B`, from the cost tables
 (median over the context intervals). The width with the most tokens per unit of time wins. Width `1` verifies
 only the root and can still run draft KV extension. Width `0` means native in-engine decode with no draft
-forward or draft KV update. It requires separate measured round times and adapter support.
-On a vLLM host exposing `SpeculativeConfig.native_decode_batch_sizes`, automatic chains pass
-selected width-0 ranges separately from the draft-count schedule. The host stops draft work,
-drains pending verification and uses native target metadata and graphs. Suspension lasts until
-request finish and spreads to requests merged into the same batch, because resuming would require
-draft KV catch-up. Fresh requests can speculate after those requests finish.
-This requires synchronous Model Runner V2 with prefix caching and KV transfer disabled, and eager
-execution or full decode graphs. Trees and unsupported host configurations refuse native OFF.
-Older hosts still reject a selected width 0. Width 1 and explicit K=0 schedules keep their
-root-only speculative semantics. Draft weights and KV reservations stay allocated, so width-0
-round times must be measured with the plugin installed rather than copied from a separate no-spec engine.
+forward or draft KV update. vLLM does not run it: a chain schedule that selects width 0 at some batch size refuses
+startup (`selects native target decode (width 0)`), so serve that load without speculation. Width 1 and explicit K=0
+schedules keep their root-only speculative semantics.
 The separate startup comparison is in `tools/serving_choice.py`, outside the runtime policy.
 Small batches read weights, so the widest chain wins there; large batches compute, and the width narrows.
 

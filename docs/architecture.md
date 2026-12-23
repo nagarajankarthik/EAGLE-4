@@ -39,9 +39,18 @@ sglang's `CustomSpecAlgo` and related classes:
 | `SpecInput.flashinfer_verify_variant` | gives FlashInfer a tree-tail mask attention variant for batch-size-1 verify graphs |
 | `accept_step` of `run_eagle_verify` | replaces the accept bookkeeping of a greedy batch-size-1 round with two fused launches |
 
-vLLM runs the method on its Model Runner V2. The plugin uses its speculative-method registry, the speculator hooks
-`prepare_verify_inputs`, `make_rejection_sampler` and `post_accept`, the linear-attention verify extension for GDN
-layers, and the `CUSTOM` attention backend slot.
+vLLM (0.36.0rc1 with the eagle-harness verify hooks) runs the method on its Model Runner V2. The plugin registers a
+`SpeculatorConfig` (`eagle_harness/vllm/speculator_config.py`) with `register_speculative_method`; vLLM hands it the
+method's JSON config as `speculator_options`. Chain mode (`node_top_k` 1) drafts with vLLM's own EAGLE loop and
+verifies with vLLM's rejection sampler. The plugin uses these hooks, all but `disable_aux_stream` in tree mode only:
+
+| hook | what eagle-harness does with it |
+|---|---|
+| `BaseSpeculator.prepare_verify_inputs` | stages the batch's trees and moves the forward's positions to tree depths |
+| `BaseSpeculator.custom_sampler` | supplies the tree rejection sampler, which walks the tree and then moves the accepted rows' KV and linear-attention states to the chain slots |
+| `verify_extension` of `QwenGatedDeltaNetAttention` and `MambaMixer2` | set on the target's layers at load: their spec-decode rows run the GDN and Mamba2 tree verify kernels |
+| `SharedExperts.disable_aux_stream` | keeps a latent-MoE draft's shared expert on the draft's stream, so its forward can run inside conditional CUDA graphs |
+| the `CUSTOM` attention backend slot | tree attention for the target's full-attention layers |
 
 TokenSpeed runs the method as a drafter on its plugin registries. The plugin uses `register_drafter` and
 `register_model` and generic hooks of the pinned TokenSpeed release build: the method's JSON

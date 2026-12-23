@@ -80,8 +80,8 @@ SGLang and vLLM support sampled requests with the engine-specific restrictions b
 do not establish distribution equivalence for every model and workload.
 
 - vLLM: seeded sampling uses the target sampler, but an identical seed is not a blanket guarantee of the same
-  no-spec text or distribution qualification. vLLM itself
-  refuses min-p and logit bias with any speculative method. A batch with
+  no-spec text or distribution qualification. Tree verification applies min-p and logit bias per node; they are
+  not measured yet on vLLM 0.36.0rc1 (the eagle 0.1.0 engine refused them with speculation). A batch with
   repetition, frequency or presence penalties, bad words, a thinking budget or a custom logits processor is
   verified as chains using the host rejection sampler, which can accept fewer tokens. This fallback is not a
   claim of token-identical output across different numerical execution shapes.
