@@ -127,8 +127,6 @@ def serving_command(args: argparse.Namespace) -> list[str]:
     }
     options.update(args.engine_args)
     return [
-        "env",
-        "VLLM_USE_V2_MODEL_RUNNER=1",
         sys.executable,
         "-m",
         "vllm.entrypoints.cli.main",

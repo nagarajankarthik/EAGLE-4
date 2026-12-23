@@ -19,8 +19,8 @@ from __future__ import annotations
 
 import torch
 
-from vllm.v1.attention.backends.fa_utils import is_quantized_kv_cache
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend, FlashAttentionImpl, FlashAttentionMetadata
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 from eagle_harness.vllm.verify_attention import verify_attention
 from eagle_harness.vllm.verify_layout import get_stage

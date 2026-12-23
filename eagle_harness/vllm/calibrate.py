@@ -422,7 +422,6 @@ def main(argv: list[str] | None = None) -> None:
     f.add_argument("data_path")
     f.add_argument("raws", nargs="+")
     args = parser.parse_args(argv)
-    os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
     if args.command == "measure":
         measure(
             args.raw,

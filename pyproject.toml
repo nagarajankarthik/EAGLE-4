@@ -17,7 +17,7 @@ dependencies = ["numpy", "packaging", "torch"]
 # eagle_harness/compat.py keeps the same ranges and checks the hooks at load time. FlashInfer 0.7.2 adds the public
 # variant API the sglang tree-tail mask verify uses (jit_args, variant_owns_mask).
 sglang = ["sglang>=0.5.23.dev0,<0.6", "flashinfer-python>=0.7.2"]
-vllm = ["vllm>=0.32.0rc1.dev283,!=0.32.0"]
+vllm = ["vllm>=0.36.0rc1.dev0"]
 # TokenSpeed needs the release build with eagle-harness plugin hooks; see docs/install.md.
 tokenspeed = ["tokenspeed>=0.1.1,<0.2"]
 test = ["pytest", "scipy"]

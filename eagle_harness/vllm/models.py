@@ -113,7 +113,7 @@ def _latent_moe(config: Any, vllm_config: VllmConfig, prefix: str) -> nn.Module:
     """The draft's latent ReLU^2 MoE, built as the target's block (vLLM's ``NemotronHMoE``): sigmoid router over
     bias-corrected scores, experts in the latent space between ``fc1_latent_proj`` / ``fc2_latent_proj``,
     ``routed_scaling_factor`` on the routed sum, plus the ReLU^2 shared expert; reduced once over TP."""
-    from vllm.model_executor.models.nemotron_h import NemotronHMoE
+    from vllm.models.nemotron_h.common.model import NemotronHMoE
 
     moe_config = latent_moe_config(config)
     return NemotronHMoE(moe_config, quant_config=None, parallel_config=vllm_config.parallel_config, prefix=prefix)

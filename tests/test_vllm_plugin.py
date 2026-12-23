@@ -405,29 +405,6 @@ def test_register_refuses_a_vllm_without_a_mapped_hook(monkeypatch):
     assert "Fix: install vllm with the eagle-harness hooks" in message
 
 
-@pytest.mark.parametrize("layout", [0, 1], ids=["review-head", "release-0.1.0"])
-def test_verify_extension_module_follows_the_engine_layout(monkeypatch, layout):
-    import types
-
-    from eagle_harness.vllm import adapter
-
-    present = types.ModuleType(adapter.VERIFY_EXTENSION_MODULES[layout])
-    for i, name in enumerate(adapter.VERIFY_EXTENSION_MODULES):
-        monkeypatch.setitem(sys.modules, name, present if i == layout else None)  # None: import raises
-    assert adapter.verify_extension_module() is present
-
-
-def test_verify_extension_hook_counts_either_layout(monkeypatch):
-    from eagle_harness.vllm import adapter
-
-    (hook,) = [use.hook for use in HOOK_MAP if "LinearAttnVerifyExtension" in use.hook]
-    for layout in adapter.VERIFY_EXTENSION_MODULES:
-        monkeypatch.setattr(adapter, "_exists_one", lambda path, layout=layout: path.startswith(layout + ":"))
-        assert adapter._exists(hook)
-    monkeypatch.setattr(adapter, "_exists_one", lambda path: False)
-    assert not adapter._exists(hook)
-
-
 @pytest.mark.parametrize("has_field", [True, False], ids=["release-0.1.0", "review-head"])
 def test_async_scheduling_opt_in_only_where_the_engine_has_the_field(has_field):
     import dataclasses
@@ -458,10 +435,9 @@ def test_speculator_hooks_match_the_vllm_signatures(name):
 
 
 def test_gdn_extension_factory_follows_the_mode():
-    from eagle_harness.vllm.adapter import verify_extension_module
-    from eagle_harness.vllm.gdn_tree_verify import TreeVerify, create_extension
+    from vllm.model_executor.layers.mamba.verify_extension import LinearAttnVerifyExtension
 
-    LinearAttnVerifyExtension = verify_extension_module().LinearAttnVerifyExtension
+    from eagle_harness.vllm.gdn_tree_verify import TreeVerify, create_extension
 
     def config(method_config):
         return SimpleNamespace(speculative_config=SimpleNamespace(method_config=method_config))

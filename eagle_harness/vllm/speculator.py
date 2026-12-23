@@ -38,8 +38,8 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import Attention
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import SpeculatorCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
-from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.cudagraph_utils import SpeculatorCudaGraphManager
 
 from eagle_harness.vllm.batch_policy import BatchPolicy, host_speculator_hooks
 from eagle_harness.vllm.config import (
@@ -145,7 +145,7 @@ class HarnessSpeculator(EagleSpeculator):
             self.drafter.graphs = cudagraph_mode != CUDAGraphMode.NONE
             # the draft steps are the drafter's (one graph of its own per batch size); only the draft prefill is a vLLM graph
             self.decode_cudagraph_manager = SpeculatorCudaGraphManager(
-                self.vllm_config, self.device, CUDAGraphMode.NONE, decode_query_len=1
+                self.vllm_config, self.device, CUDAGraphMode.NONE, decode_query_lens={1: self.max_num_reqs}
             )
 
     # ------------------------------------------------------------------ KV caches and state of the target
@@ -155,7 +155,7 @@ class HarnessSpeculator(EagleSpeculator):
         return [
             (
                 gid,
-                group.kv_cache_spec.block_size,
+                group.block_size,
                 [context[name] for name in group.layer_names if name != self.draft_layer_name],
             )
             for gid, group in enumerate(self.kv_cache_config.kv_cache_groups)
@@ -177,7 +177,7 @@ class HarnessSpeculator(EagleSpeculator):
             groups = self.kv_cache_config.kv_cache_groups
             draft = next(gid for gid, group in enumerate(groups) if self.draft_layer_name in group.layer_names)
             draft_layer = self.vllm_config.compilation_config.static_forward_context[self.draft_layer_name]
-            self.drafter.bind_cache(draft_layer.kv_cache, groups[draft].kv_cache_spec.block_size)
+            self.drafter.bind_cache(draft_layer.kv_cache, groups[draft].block_size)
             self._bound = SimpleNamespace(
                 kv=KvCompactor([layer.kv_cache for layer in kv_layers], kv_tables, kv_blocks, self.device),
                 state=LinearStateCommit(linear_layers, linear_slots, self.device),

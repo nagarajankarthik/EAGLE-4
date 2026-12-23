@@ -164,7 +164,8 @@ def test_vllm_sweeps_every_required_width_before_fitting(monkeypatch, tmp_path):
     assert [int(command[-1]) for command in calls[:-1]] == [8, 16, 32, 64]
     assert calls[-1].count("fit") == 1
     assert all(command[command.index("--tp") + 1] == "2" for command in calls)
-    assert "exec env VLLM_USE_V2_MODEL_RUNNER=1" in (output / "serve.sh").read_text()
+    serve = shlex.join([sys.executable, "-m", "vllm.entrypoints.cli.main", "serve", "m"])
+    assert f"exec {serve} " in (output / "serve.sh").read_text()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="GPU workers use POSIX process groups")
