@@ -188,7 +188,7 @@ class HarnessSpeculator(EagleSpeculator):
             groups = self.kv_cache_config.kv_cache_groups
             draft = next(gid for gid, group in enumerate(groups) if self.draft_layer_name in group.layer_names)
             draft_layer = self.vllm_config.compilation_config.static_forward_context[self.draft_layer_name]
-            self.drafter.bind_cache(draft_layer.kv_cache, groups[draft].block_size)
+            self.drafter.bind_cache(draft_layer.kv_cache, groups[draft].block_size, self.max_model_len)
             self._bound = SimpleNamespace(
                 kv=KvCompactor([layer.kv_cache for layer in kv_layers], kv_tables, kv_blocks, self.device),
                 state=LinearStateCommit(linear_layers, linear_slots, self.device),

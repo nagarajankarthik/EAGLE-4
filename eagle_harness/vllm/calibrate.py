@@ -164,7 +164,7 @@ class CalibrationProbe:
                 max_reqs=1,
                 device=speculator.device,
             )
-            drafter.bind_cache(layer.kv_cache, groups[group].block_size)
+            drafter.bind_cache(layer.kv_cache, groups[group].block_size, speculator.max_model_len)
             hidden = torch.randn(
                 1, speculator.model.config.hidden_size, device=speculator.device, dtype=drafter.tree.root_hidden.dtype
             )

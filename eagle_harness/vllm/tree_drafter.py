@@ -71,6 +71,7 @@ class TreeDrafter:
         self.head_dim = attn.head_size
         self.kv_view: torch.Tensor | None = None
         self.table_block_size = 0
+        self.max_model_len = 0
         # CUDA graphs of the whole growth and selection, one per (batch size, count): the steps are device-only (no host
         # reads), so a round's ``depth - 1`` draft forwards and the choice of verify rows replay as one launch. ``graphs``: switched on by the speculator when
         # the engine runs with graphs.
@@ -84,11 +85,13 @@ class TreeDrafter:
         self._capture_stream = None
         self._conditional_stream = None
 
-    def bind_cache(self, kv_cache: torch.Tensor, table_block_size: int) -> None:
+    def bind_cache(self, kv_cache: torch.Tensor, table_block_size: int, max_model_len: int) -> None:
         """The draft layer's KV cache ``[blocks, heads, slots, 2 * head_dim]``, viewed ``[blocks, slots, heads, 2 * D]``;
-        ``table_block_size``: tokens per block of the block table (a multiple of the cache's own blocks)."""
+        ``table_block_size``: tokens per block of the block table (a multiple of the cache's own blocks);
+        ``max_model_len``: the scheduler allocates no draft scratch past it."""
         self.kv_view = kv_cache.transpose(1, 2)
         self.table_block_size = table_block_size
+        self.max_model_len = max_model_len
 
     # ------------------------------------------------------------------ growth
     def seed(self, num_reqs: int, probs: torch.Tensor, tokens: torch.Tensor, hidden: torch.Tensor) -> None:
@@ -177,6 +180,7 @@ class TreeDrafter:
             top_k=k,
             table_block=self.table_block_size,
             cache_block=self.kv_view.shape[1],
+            limit=min(block_table.shape[1], -(-self.max_model_len // self.table_block_size)) * self.table_block_size,
         )
         for step in range(1, self.depth):
             args = (slots[:, step - 1], blocks[step - 1], offsets[step - 1], positions[step - 1])

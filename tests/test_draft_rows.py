@@ -28,10 +28,41 @@ def test_step_slots_match_the_torch_index_math(bs, steps, k, table_block, cache_
     slots = (table.gather(1, scratch // table_block).long() * table_block + scratch % table_block).view(bs, steps, k)
     rows = slots.transpose(0, 1).reshape(steps, bs * k)
     positions = (committed[None, :] + torch.arange(steps, device=DEV)[:, None]).repeat_interleave(k, dim=1)
-    got = draft_step_slots(table, committed, steps=steps, top_k=k, table_block=table_block, cache_block=cache_block)
+    got = draft_step_slots(
+        table,
+        committed,
+        steps=steps,
+        top_k=k,
+        table_block=table_block,
+        cache_block=cache_block,
+        limit=blocks_per_req * table_block,
+    )
     want = (slots, rows // cache_block, rows % cache_block, positions)
     for g, w in zip(got, want):
         assert g.dtype == torch.int64 and torch.equal(g, w)
+
+
+@needs_triton
+def test_step_slots_past_the_limit_go_to_the_null_block():
+    """A request within the draft span of max_model_len: its scratch past the row's last addressable token writes to
+    block 0, and never reads past its block-table row (the next request's blocks)."""
+    from eagle_harness.vllm.draft_rows import draft_step_slots
+
+    steps, k, table_block = 11, 4, 16
+    table = torch.arange(1, 1 + 2 * 4, dtype=torch.int32, device=DEV).view(2, 4)  # rows of 4 blocks: 64 tokens each
+    limit = 4 * table_block
+    committed = torch.tensor([limit - 3, 5], device=DEV)  # request 0 has 3 tokens of room, request 1 all of it
+    slots, blocks, _, _ = draft_step_slots(
+        table, committed, steps=steps, top_k=k, table_block=table_block, cache_block=table_block, limit=limit
+    )
+    scratch = committed[:, None] + torch.arange(steps * k, device=DEV)
+    inside = scratch < limit
+    flat = slots.view(2, -1)
+    want = table.long().gather(1, (scratch // table_block).clamp(max=3)) * table_block + scratch % table_block
+    assert torch.equal(flat[inside], want[inside])
+    assert torch.equal(flat[~inside] // table_block, torch.zeros_like(flat[~inside]))  # the null block
+    assert int(inside[0].sum()) == 3 and bool(inside[1].all())
+    assert int(blocks.max()) < int(table.max()) + 1
 
 
 @needs_triton

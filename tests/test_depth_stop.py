@@ -460,7 +460,7 @@ def test_captured_growth_with_conditional_steps_equals_the_full_depth(bs, count,
         drafter = TreeDrafter(
             model, attn, top_k=K, depth=depth, max_reqs=bs, device=torch.device(dev), min_gain=min_gain
         )
-        drafter.bind_cache(kv, block)
+        drafter.bind_cache(kv, block, 16 * block)
         drafter.graphs = graphs
         out = []
         # temp 0: every candidate has the same probability, so no child can outrank the verify set: a round that must stop

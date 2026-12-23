@@ -28,6 +28,7 @@ def _draft_step_slots_kernel(
     num_reqs,
     table_block,
     cache_block,
+    limit,
     STEPS: tl.constexpr,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -38,7 +39,10 @@ def _draft_step_slots_kernel(
     step, lane = i // K, i % K
     base = tl.load(committed + req)
     scratch = base + i
-    block = tl.load(block_table + req * stride_table + scratch // table_block, mask=ok, other=0).to(tl.int64)
+    # Scratch past what the request may address (near max_model_len, where the scheduler caps the lookahead) goes to
+    # the null block 0 instead of past its block-table row.
+    block = tl.load(block_table + req * stride_table + scratch // table_block, mask=ok & (scratch < limit), other=0)
+    block = block.to(tl.int64)
     slot = block * table_block + scratch % table_block
     tl.store(slots + req * STEPS * K + i, slot, mask=ok)
     row = step * (num_reqs * K) + req * K + lane  # a step's rows: request-major, then lane
@@ -48,11 +52,23 @@ def _draft_step_slots_kernel(
 
 
 def draft_step_slots(
-    block_table: torch.Tensor, committed: torch.Tensor, *, steps: int, top_k: int, table_block: int, cache_block: int
+    block_table: torch.Tensor,
+    committed: torch.Tensor,
+    *,
+    steps: int,
+    top_k: int,
+    table_block: int,
+    cache_block: int,
+    limit: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Step ``s`` (1-based) writes lane ``j`` of request ``b`` at token ``committed[b] + (s - 1) * K + j`` and runs it
-    at position ``committed[b] + s - 1``. Returns ``slots [bs, steps, K]`` (flat token slots of the block table),
-    ``blocks`` / ``offsets`` ``[steps, bs * K]`` (in the cache's own blocks) and ``positions [steps, bs * K]``, int64."""
+    at position ``committed[b] + s - 1``. Tokens at or past ``limit`` (the tokens a request's blocks can cover:
+    ``max_model_len`` rounded up to a block, within the table's row) write to the null block 0: the scheduler caps
+    the draft lookahead at ``max_model_len``, so a request that close to it holds no blocks there, and its block-table
+    row ends. Those rows' draft attention reads junk keys, which costs acceptance only (the target verifies).
+
+    Returns ``slots [bs, steps, K]`` (flat token slots of the block table), ``blocks`` / ``offsets`` ``[steps, bs * K]``
+    (in the cache's own blocks) and ``positions [steps, bs * K]``, int64."""
     bs = committed.shape[0]
     slots = torch.empty(bs, steps, top_k, dtype=torch.int64, device=committed.device)
     blocks = torch.empty(steps, bs * top_k, dtype=torch.int64, device=committed.device)
@@ -68,6 +84,7 @@ def draft_step_slots(
         bs,
         table_block,
         cache_block,
+        limit,
         STEPS=steps,
         K=top_k,
         BLOCK=triton.next_power_of_2(steps * top_k),
