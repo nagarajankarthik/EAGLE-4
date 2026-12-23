@@ -95,3 +95,23 @@ def test_latent_rows_enter_engine_context_only_when_missing(monkeypatch, context
     out = models.LlamaForCausalLMEagle4._moe_rows(SimpleNamespace(vllm_config=config), mlp, x)
     torch.testing.assert_close(out, x * 2)
     assert events == (["mlp"] if context_exists else ["enter", "mlp", "exit"])
+
+
+def test_kernel_ops_pin_the_norm_and_rotary_ops_to_vllms_kernels(monkeypatch):
+    """The draft rows run eagerly: vLLM's IR ops must dispatch to the compiled kernels, not the native torch code an
+    inductor-compiled model selects."""
+    from vllm import ir
+
+    pinned = []
+
+    @contextlib.contextmanager
+    def set_priority(self, priority):
+        pinned.append((self.name, priority))
+        yield
+
+    monkeypatch.setattr(type(ir.ops.rms_norm), "set_priority", set_priority)
+    monkeypatch.setattr(model_rows, "current_platform", SimpleNamespace(is_cuda_alike=lambda: True))
+    with model_rows._kernel_ops():
+        names = {name for name, _ in pinned}
+    assert names == {"rms_norm", "fused_add_rms_norm", "rotary_embedding", "rotary_embedding_query_only"}
+    assert all(priority == ["vllm_c", "native"] for _, priority in pinned)

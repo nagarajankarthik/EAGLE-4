@@ -118,10 +118,15 @@ def _kernel(op: Any) -> Callable[..., Any]:
 
 @contextlib.contextmanager
 def _kernel_ops():
-    """Dispatch vLLM's RMSNorm IR ops to their compiled kernels (an inductor-compiled model selects the native torch code,
-    which is one launch per elementwise step outside a compiled graph)."""
+    """Dispatch vLLM's RMSNorm and rotary IR ops to their compiled kernels (an inductor-compiled model selects the native
+    torch code, which is one launch per elementwise step outside a compiled graph)."""
     with contextlib.ExitStack() as stack:
         if current_platform.is_cuda_alike():
-            for op in (ir.ops.rms_norm, ir.ops.fused_add_rms_norm):
+            for op in (
+                ir.ops.rms_norm,
+                ir.ops.fused_add_rms_norm,
+                ir.ops.rotary_embedding,
+                ir.ops.rotary_embedding_query_only,
+            ):
                 stack.enter_context(op.set_priority(["vllm_c", "native"]))
         yield

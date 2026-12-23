@@ -140,6 +140,9 @@ class HarnessSpeculator(EagleSpeculator):
                     f"eagle_harness tree mode needs its own rejection sampler, but {type(self.model_state).__name__} "
                     "supplies vLLM's samplers; use chain mode (node_top_k 1)"
                 )
+            # vLLM calls this before every KV cache allocation (the profiling one included): bind the new caches.
+            self._bound = None
+            self.stage.state_slots.clear()
             for _, _, layers in self._groups():  # one linear layer of each group publishes the group's state slots
                 if layers and not isinstance(layers[0], Attention):
                     self.stage.publish_slots_of(layers[0].prefix)

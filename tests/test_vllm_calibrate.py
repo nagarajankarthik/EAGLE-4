@@ -216,3 +216,74 @@ def test_merge_rejects_different_tp(tmp_path):
         paths.append(str(path))
     with pytest.raises(ValueError, match="differ in tp"):
         merge(paths)
+
+
+@pytest.mark.parametrize("committed", [None, 3])
+def test_draft_calibration_addresses_only_backed_blocks_in_the_draft_context(monkeypatch, committed):
+    """The dummy block table of the draft timing names blocks the KV cache backs (an extensible cache commits a prefix
+    of its capacity), the drafter reads the draft group's block size, and the steps run in vLLM's draft context."""
+    import contextlib
+
+    import torch
+
+    pytest.importorskip("vllm")
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from eagle_harness.vllm import calibrate, tree_drafter
+    from eagle_harness.vllm.calibrate import CalibrationProbe
+
+    events = []
+
+    class Drafter:
+        def __init__(self, model, layer, *, top_k, **kwargs):
+            self.tree = SimpleNamespace(root_hidden=torch.zeros(1, 4))
+
+        def bind_cache(self, kv_cache, table_block_size):
+            events.append(("bind", table_block_size))
+
+        def seed(self, *args):
+            pass
+
+        def grow(self, num_reqs, committed, table):
+            events.append(("grow", int(committed[0]), in_draft))
+
+    in_draft = False
+
+    @contextlib.contextmanager
+    def draft_context():
+        nonlocal in_draft
+        in_draft = True
+        yield
+        in_draft = False
+
+    monkeypatch.setattr(tree_drafter, "TreeDrafter", Drafter)
+    monkeypatch.setattr(calibrate, "time_graph", lambda run: run() or 1.0)
+    draft = "model.layers.1.self_attn.attn"
+    groups = [SimpleNamespace(layer_names=["model.layers.0.attn"], block_size=64)]
+    groups.append(SimpleNamespace(layer_names=[draft], block_size=32))
+    tables = [torch.zeros(2, 5, dtype=torch.int32), torch.zeros(2, 5, dtype=torch.int32)]
+    speculator = SimpleNamespace(
+        attn_groups=[[AttentionGroup(None, [draft], None, 1, kernel_block_size=16, kernel_block_stride=0)]],
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context={draft: SimpleNamespace(kv_cache=None)})
+        ),
+        draft_layer_name=draft,
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups, num_blocks=4),
+        block_tables=SimpleNamespace(input_block_tables=tables),
+        model=SimpleNamespace(config=SimpleNamespace(hidden_size=4)),
+        device=torch.device("cpu"),
+    )
+    probe = CalibrationProbe()
+    probe.model_runner = SimpleNamespace(
+        speculator=speculator,
+        extensible_kv_cache=None if committed is None else SimpleNamespace(num_committed_blocks=committed),
+        draft_context=draft_context,
+    )
+    rows = probe.calibrate_draft([2], [100, 200])
+    assert [row["cache_length"] for row in rows] == [100, 200]
+    assert events == [("bind", 32), ("grow", 100, True), ("grow", 200, True)]
+    assert tables[1][0].tolist() == [i % (committed or 4) for i in range(5)] and not tables[0].any()
+
+    speculator.attn_groups[0][0].kernel_block_stride = 64  # packed sliding-window pages
+    with pytest.raises(NotImplementedError, match="kernel_block_stride 64"):
+        probe.calibrate_draft([2], [100])

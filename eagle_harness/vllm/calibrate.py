@@ -140,21 +140,20 @@ class CalibrationProbe:
 
     def calibrate_draft(self, rows_per_step: list[int], lengths: list[int]) -> list[dict]:
         """Time one tree step of the draft (``k`` rows of one request) at every cache length."""
+        from eagle_harness.vllm.speculator import check_contiguous_kernel_blocks
         from eagle_harness.vllm.tree_drafter import TreeDrafter
 
-        speculator = self.model_runner.speculator
+        runner, speculator = self.model_runner, self.model_runner.speculator
+        check_contiguous_kernel_blocks(speculator.attn_groups)
         context = speculator.vllm_config.compilation_config.static_forward_context
         layer = context[speculator.draft_layer_name]
-        group = next(
-            g
-            for g, spec in enumerate(speculator.kv_cache_config.kv_cache_groups)
-            if speculator.draft_layer_name in spec.layer_names
-        )
-        block_size = speculator.kv_cache_config.kv_cache_groups[group].kv_cache_spec.block_size
+        groups = speculator.kv_cache_config.kv_cache_groups
+        group = next(g for g, spec in enumerate(groups) if speculator.draft_layer_name in spec.layer_names)
         table = speculator.block_tables.input_block_tables[group][:1]
-        table.copy_(
-            torch.arange(table.shape[1], device=table.device) % layer.kv_cache.shape[0]
-        )  # valid blocks, any content
+        # Valid blocks, any content: an extensible KV cache backs only its committed blocks.
+        extensible = runner.extensible_kv_cache
+        blocks = speculator.kv_cache_config.num_blocks if extensible is None else extensible.num_committed_blocks
+        table.copy_(torch.arange(table.shape[1], device=table.device) % blocks)
         out = []
         for k in rows_per_step:
             drafter = TreeDrafter(
@@ -165,7 +164,7 @@ class CalibrationProbe:
                 max_reqs=1,
                 device=speculator.device,
             )
-            drafter.bind_cache(layer.kv_cache, block_size)
+            drafter.bind_cache(layer.kv_cache, groups[group].block_size)
             hidden = torch.randn(
                 1, speculator.model.config.hidden_size, device=speculator.device, dtype=drafter.tree.root_hidden.dtype
             )
@@ -177,7 +176,8 @@ class CalibrationProbe:
             )
             for length in lengths:
                 committed = torch.full((1,), length, dtype=torch.int64, device=speculator.device)
-                us = time_graph(lambda drafter=drafter, committed=committed: drafter.grow(1, committed, table))
+                with runner.draft_context():  # as the served draft steps run
+                    us = time_graph(lambda drafter=drafter, committed=committed: drafter.grow(1, committed, table))
                 out.append({"query_length": k, "cache_length": length, "time_us": us})
         return out
 

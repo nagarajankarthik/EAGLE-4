@@ -290,6 +290,27 @@ def test_tree_mode_replaces_the_draft_decode_graphs_and_needs_its_own_sampler(mo
     assert speculator.drafter.graphs
 
 
+def test_each_kv_cache_allocation_is_bound_afresh(monkeypatch):
+    """vLLM allocates a profiling KV cache, frees it and allocates the served one, calling ``init_cudagraph_manager``
+    before each: nothing bound to the first may outlive it."""
+    monkeypatch.setattr(_defining("init_cudagraph_manager"), "init_cudagraph_manager", lambda self, mode: None)
+    monkeypatch.setattr(module, "SpeculatorCudaGraphManager", lambda *args, **kwargs: None)
+    speculator = _speculator()
+    speculator.vllm_config, speculator.max_num_reqs = SimpleNamespace(), 8
+    speculator.drafter, speculator.rejection_sampler = SimpleNamespace(), object()
+    gdn, gone = SimpleNamespace(prefix="model.layers.0.linear_attn"), SimpleNamespace(prefix="model.layers.4.mixer")
+    speculator._groups = lambda: [(0, 16, [gdn]), (1, 16, [gone])]
+    speculator.init_cudagraph_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
+    profiling = speculator.stage.state_slots[gdn.prefix]
+    speculator._bound = SimpleNamespace()  # bound to the profiling caches by a dummy round
+    mamba2 = SimpleNamespace(prefix="model.layers.2.mixer")
+    speculator._groups = lambda: [(0, 16, [mamba2]), (1, 16, [gdn])]  # the served layout
+    speculator.init_cudagraph_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
+    assert speculator._bound is None
+    assert set(speculator.stage.state_slots) == {gdn.prefix, mamba2.prefix}
+    assert speculator.stage.state_slots[gdn.prefix] is not profiling
+
+
 # ------------------------------------------------------------------ kernel blocks
 def _group(gid: int, stride: int) -> AttentionGroup:
     names = [f"model.layers.{gid}.self_attn.attn", f"model.layers.{gid + 4}.self_attn.attn"]
