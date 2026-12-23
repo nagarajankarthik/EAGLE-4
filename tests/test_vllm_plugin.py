@@ -574,6 +574,11 @@ def test_latent_moe_drafts_are_refused_exactly_on_all2all_kernels(make_spec, par
     in_tree = "a latent-MoE draft with data_parallel_size > 1 in tree mode" in tree
     assert in_tree == (config.data_parallel_size > 1)
     assert bool(tree) == (in_tree or moe.use_all2all_kernels)
+    # A chain still serves data parallelism, but not with prefill_skip_draft_verification.
+    skip = make_spec(CHAIN, prefill_skip_draft_verification=True)
+    in_chain = "a latent-MoE draft with data_parallel_size > 1 and prefill_skip_draft_verification"
+    assert (in_chain in refused_settings(_resolved(skip, draft=draft, **parallel))) == (config.data_parallel_size > 1)
+    assert in_chain not in refused_settings(_resolved(skip, **parallel))
 
 
 @pytest.mark.parametrize(

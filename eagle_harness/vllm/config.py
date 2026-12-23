@@ -286,8 +286,10 @@ def refused_settings(spec_config: Any) -> List[str]:
     """The settings of a resolved ``SpeculativeConfig`` the harness does not serve (empty: none).
 
     Both modes refuse verification other than the standard lossless one (the schedules price exactly that), a
-    schedule vLLM would drop, Qwen4Exp targets and a latent-MoE draft on all-to-all expert parallelism (its MoE runs
-    collectives inside conditional CUDA graphs). Tree mode also refuses what the tree verify does not cover, and a
+    schedule vLLM would drop, Qwen4Exp targets, a latent-MoE draft on all-to-all expert parallelism (its MoE runs
+    collectives inside conditional CUDA graphs) and a latent-MoE draft on data parallelism with
+    ``prefill_skip_draft_verification`` (idle ranks of vLLM builds that draft a full round in their dummy steps leave
+    its gathers out of step). Tree mode also refuses what the tree verify does not cover, and a
     latent-MoE draft on data parallelism: its MoE gathers across data-parallel ranks, whose tree drafters do not run
     in step.
     """
@@ -322,6 +324,10 @@ def refused_settings(spec_config: Any) -> List[str]:
                 "a latent-MoE draft on all-to-all expert parallelism (enable_expert_parallel with data or prefill "
                 "context parallelism)"
             ),
+        ),
+        (
+            latent_moe and parallel.data_parallel_size > 1 and spec_config.prefill_skip_draft_verification,
+            "a latent-MoE draft with data_parallel_size > 1 and prefill_skip_draft_verification",
         ),
     ]
     if parse_options(spec_config).node_top_k > 1:

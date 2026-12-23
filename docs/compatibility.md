@@ -102,6 +102,9 @@ priced. In both modes:
   `prefill_skip_draft_verification`;
 - a latent-MoE draft where its MoE would use all-to-all kernels: expert parallelism together with data or prefill
   context parallelism. Tensor parallelism, with or without expert parallelism, is allowed;
+- a latent-MoE draft with `data_parallel_size` above 1 together with `prefill_skip_draft_verification`. Its MoE
+  exchanges tokens across data-parallel ranks, and vLLM builds whose idle ranks draft a full round in their dummy
+  steps, while busy ranks draft none, leave those exchanges out of step;
 - a chain schedule that selects native target decode (width 0).
 
 Tree mode (`node_top_k` above 1) also refuses:
