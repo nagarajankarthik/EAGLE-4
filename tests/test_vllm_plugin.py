@@ -480,13 +480,18 @@ def test_chains_serve_what_only_trees_refuse(make_spec, fields):
     make_spec(CHAIN, **fields)
 
 
+def _parallel_config(**parallel):
+    """A ``ParallelConfig`` of these sizes on any host: an explicit backend skips vLLM's check of the local GPU count."""
+    return ParallelConfig(distributed_executor_backend="mp", **parallel)
+
+
 def _resolved(spec, *, model_type="llama", is_moe=False, draft=None, **parallel):
     """``spec`` with another target text model type, MoE flag, draft config or target parallel config."""
     spec = copy.copy(spec)
     spec.target_model_config = SimpleNamespace(
         enable_trace_replay=False, is_moe=is_moe, hf_text_config=SimpleNamespace(model_type=model_type)
     )
-    spec.target_parallel_config = ParallelConfig(**parallel)
+    spec.target_parallel_config = _parallel_config(**parallel)
     if draft is not None:
         spec.draft_model_config = SimpleNamespace(hf_config=draft)
     return spec
@@ -543,7 +548,7 @@ def test_latent_moe_drafts_are_refused_exactly_on_all2all_kernels(make_spec, par
     import transformers
     from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 
-    config = ParallelConfig(**parallel)
+    config = _parallel_config(**parallel)
     tp, dp, pcp = config.tensor_parallel_size, config.data_parallel_size, config.prefill_context_parallel_size
     use_ep = dp * pcp * tp > 1 and config.enable_expert_parallel
     moe = FusedMoEParallelConfig(
