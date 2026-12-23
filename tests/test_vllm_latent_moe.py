@@ -14,7 +14,7 @@ import transformers
 
 pytest.importorskip("vllm")
 
-from eagle_harness.vllm import models  # noqa: E402
+from eagle_harness.vllm import models
 
 NEMOTRON_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "golden", "nemotron35_super_eagle4_draft_config.json")
 

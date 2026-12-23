@@ -6,6 +6,7 @@ a request from logits row k of that request, so those rows must be the accepted 
 the tree; and the accepted-path commit runs once per verify (CPU through the Triton interpreter, or a GPU)."""
 
 import inspect
+import itertools
 import os
 from types import SimpleNamespace
 
@@ -19,13 +20,13 @@ if not torch.cuda.is_available():
 
 pytest.importorskip("vllm")
 
-from vllm.v1.worker.gpu.sample.sampler import Sampler  # noqa: E402
-from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS  # noqa: E402
-from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler  # noqa: E402
+from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
-from eagle_harness.vllm.tree_accept import TreeRejectionSampler  # noqa: E402
-from eagle_harness.vllm.verify_layout import TreeStore, VerifyStage  # noqa: E402
-from tests.triton_probe import skip_without_vllm_triton  # noqa: E402
+from eagle_harness.vllm.tree_accept import TreeRejectionSampler
+from eagle_harness.vllm.verify_layout import TreeStore, VerifyStage
+from tests.triton_probe import skip_without_vllm_triton
 
 needs_vllm_triton = skip_without_vllm_triton()
 DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -89,7 +90,7 @@ def _batch():
         for row in range(1, size):  # off-path rows never match their parent's argmax
             if drafted[start + row] == argmax[parents[row]]:
                 drafted[start + row] = (argmax[parents[row]] + 1) % VOCAB
-        for parent, child in zip(path, path[1:]):
+        for parent, child in itertools.pairwise(path):
             drafted[start + child] = argmax[parent]
         start += size
     return logits, drafted, sizes

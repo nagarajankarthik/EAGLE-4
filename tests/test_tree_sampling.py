@@ -23,16 +23,16 @@ if not torch.cuda.is_available():
 
 pytest.importorskip("vllm")
 
-from vllm.v1.worker.gpu.sample.bad_words import BadWordsState  # noqa: E402
-from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample  # noqa: E402
-from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState  # noqa: E402
-from vllm.v1.worker.gpu.sample.penalties import PenaltiesState  # noqa: E402
-from vllm.v1.worker.gpu.sample.sampler import Sampler  # noqa: E402
-from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS  # noqa: E402
+from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
+from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
+from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
+from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
 
-from eagle_harness.vllm.tree_accept import TreeRejectionSampler  # noqa: E402
-from eagle_harness.vllm.verify_layout import TreeStore, VerifyStage  # noqa: E402
-from tests.triton_probe import skip_without_vllm_triton  # noqa: E402
+from eagle_harness.vllm.tree_accept import TreeRejectionSampler
+from eagle_harness.vllm.verify_layout import TreeStore, VerifyStage
+from tests.triton_probe import skip_without_vllm_triton
 
 needs_vllm_triton = skip_without_vllm_triton()
 DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
