@@ -61,10 +61,16 @@ def one_rank(tmp_path):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="vLLM's fused MoE needs a GPU")
 def test_latent_moe_draft_mlp_replays_in_conditional_graph(one_rank):
-    """With its shared expert inline (as the draft builds it), the latent MoE captured in a conditional node computes
-    the eager output when the condition holds and nothing when it does not."""
+    """With its shared expert inline (as the draft builds it), the latent MoE captured in a conditional node the way
+    the tree drafter captures one computes the eager output when the condition holds and nothing when it does not.
+
+    The drafter runs each conditional body on its own stream entered with ``torch.cuda.stream``. vLLM's router gate
+    (``GateLinear``) computes wrongly in a body captured on the node's own child stream, so the test goes through
+    ``TreeDrafter._capture_if`` rather than capturing the body itself."""
     from vllm.forward_context import set_forward_context
     from vllm.utils.torch_utils import set_default_torch_dtype
+
+    from eagle_harness.vllm.tree_drafter import TreeDrafter
 
     if not hasattr(torch.cuda.CUDAGraph(), "begin_capture_to_if_node"):
         pytest.skip("needs conditional CUDA graph nodes")
@@ -92,14 +98,13 @@ def test_latent_moe_draft_mlp_replays_in_conditional_graph(one_rank):
 
     x = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16)
     go = torch.ones((), dtype=torch.bool, device="cuda")
+    drafter = SimpleNamespace(_go=go, _conditional_stream=torch.cuda.Stream(), device=go.device)
     out = torch.zeros_like(x)
     graph = torch.cuda.CUDAGraph()
     with set_forward_context(None, one_rank, num_tokens=x.shape[0]):
         want = mlp(x).clone()  # eager first, as the draft's first round of a shape runs
-        with torch.cuda.graph(graph):
-            graph.begin_capture_to_if_node(go)
+        with torch.cuda.graph(graph), TreeDrafter._capture_if(drafter, graph):
             out.copy_(mlp(x))
-            graph.end_capture_to_conditional_node()
     graph.replay()
     torch.testing.assert_close(out, want, rtol=0, atol=0)
     assert want.abs().sum() > 0

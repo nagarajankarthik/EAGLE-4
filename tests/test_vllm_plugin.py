@@ -44,6 +44,12 @@ from eagle_harness.vllm.config import (
 )
 from eagle_harness.vllm.speculator_config import HarnessSpeculatorConfig, check_tree_engine
 
+
+def _parallel_config(**parallel):
+    """A ``ParallelConfig`` of these sizes on any host: an explicit backend skips vLLM's check of the local GPU count."""
+    return ParallelConfig(distributed_executor_backend="mp", **parallel)
+
+
 COST = {"data_path": "/nonexistent/cost-data"}
 STATIC = {"mode": "static"}
 CHAIN = {"mode": "static", "node_top_k": 1, "tree_depth": 5, "max_verify_width": 6}
@@ -101,7 +107,7 @@ def make_spec(registered, checkpoints):
             method=METHOD_NAME,
             model=checkpoints.draft,
             target_model_config=target or checkpoints.target,
-            target_parallel_config=parallel or ParallelConfig(),
+            target_parallel_config=parallel or _parallel_config(),
             speculator_options=options,
             **fields,
         )
@@ -294,7 +300,7 @@ def test_a_draft_model_is_required(registered, checkpoints):
         SpeculativeConfig(
             method=METHOD_NAME,
             target_model_config=checkpoints.target,
-            target_parallel_config=ParallelConfig(),
+            target_parallel_config=_parallel_config(),
             speculator_options=STATIC,
         )
 
@@ -423,7 +429,7 @@ def test_the_method_name_is_unknown_before_the_plugin_runs(checkpoints, monkeypa
             method=METHOD_NAME,
             model=checkpoints.draft,
             target_model_config=checkpoints.target,
-            target_parallel_config=ParallelConfig(),
+            target_parallel_config=_parallel_config(),
             speculator_options=STATIC,
         )
 
@@ -440,16 +446,16 @@ def test_vllm_refuses_options_the_method_does_not_list(make_spec):
         (CHAIN, {"enable_adaptive_verification": True}, "enable_adaptive_verification"),
         (STATIC, {"enable_adaptive_verification": True}, "enable_adaptive_verification"),
         (CHAIN, {"rejection_sample_method": "block"}, "rejection_sample_method='block'"),
-        (STATIC, {"parallel": ParallelConfig(pipeline_parallel_size=2)}, "pipeline_parallel_size > 1 in tree mode"),
+        (STATIC, {"parallel": _parallel_config(pipeline_parallel_size=2)}, "pipeline_parallel_size > 1 in tree mode"),
         (
             STATIC,
-            {"parallel": ParallelConfig(tensor_parallel_size=2, decode_context_parallel_size=2)},
+            {"parallel": _parallel_config(tensor_parallel_size=2, decode_context_parallel_size=2)},
             "decode_context_parallel_size > 1 in tree mode",
         ),
-        (STATIC, {"parallel": ParallelConfig(enable_dbo=True)}, "microbatching"),
+        (STATIC, {"parallel": _parallel_config(enable_dbo=True)}, "microbatching"),
         (
             STATIC,
-            {"parallel": ParallelConfig(tensor_parallel_size=2, enable_batch_sharded_sampling=True)},
+            {"parallel": _parallel_config(tensor_parallel_size=2, enable_batch_sharded_sampling=True)},
             "enable_batch_sharded_sampling in tree mode",
         ),
         (STATIC, {"draft_sample_method": "probabilistic"}, "draft_sample_method='probabilistic' in tree mode"),
@@ -471,18 +477,13 @@ def test_trace_replay_is_refused(make_spec, checkpoints):
 @pytest.mark.parametrize(
     "fields",
     [
-        {"parallel": ParallelConfig(pipeline_parallel_size=2)},
+        {"parallel": _parallel_config(pipeline_parallel_size=2)},
         {"draft_sample_method": "probabilistic"},
         {"prefill_skip_draft_verification": True},
     ],
 )
 def test_chains_serve_what_only_trees_refuse(make_spec, fields):
     make_spec(CHAIN, **fields)
-
-
-def _parallel_config(**parallel):
-    """A ``ParallelConfig`` of these sizes on any host: an explicit backend skips vLLM's check of the local GPU count."""
-    return ParallelConfig(distributed_executor_backend="mp", **parallel)
 
 
 def _resolved(spec, *, model_type="llama", is_moe=False, draft=None, **parallel):
